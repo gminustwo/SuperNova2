@@ -1,0 +1,21 @@
+# JDSP48 audio for Super Mario Galaxy 2
+
+Use the Sound page to select Speakers, Audio Quality and Low Latency Audio. Restart the game to apply changes. Volume remains live. The active mode appears in the in-game Sound page. The two new preferences are independent. Stock Switch uses Hagi and SDL. Its low-latency option lowers the host drain target from two device periods to one. The guest still has internal buffering.
+
+On supported Windows endpoints JDSP48 HQ keeps the guest decoder, pitch clock, filters, sends, buses and master saturation. A fractional-delay table replaces the two supported voice interpolation operations before their existing filters. A continuous polyphase 3:2 FIR converts the final 80-frame mix to 120 frames at 48 kHz. A stereo selection requests the guest's stereo mode before initialization. With surround, the front buses arrive in right/left order and the rear pair is separate. The host writes FL, FR, zero, zero, SL, SR. There is no bass synthesis, equalizer or limiter.
+
+## Ownership and timing
+
+The generated code contains calls into the runtime. Only the exact SMG2 1.4.0 identity in tools/patches.py receives them. A mismatched instruction stops generation. The patch table participates in GAMELIB_ID. Rebuild the generator and regenerate game libraries after changing the patch table.
+
+The guest owns voice state. One producer publishes complete FIR output with a monotonic frame count. A single event-driven IAudioClient3 consumer uses the negotiated shared period and current padding. The ring bounds bursts at 8192 frames. Its capacity is independent of the requested lead. The consumer never executes guest code. Both HQ modes use the same demand-controlled single-tick DMA and scene schedule, in whole 120-frame units. Low latency requests only the missing frames; standard buffering adds two negotiated periods of reserve, without changing the DSP or switching to the seven-subframe guest schedule. No controller code is changed.
+
+The parallel AudioOut worker acknowledges complete submitted descriptors against delivered frames. It never sets the size of the endpoint request. For WebM, the video decoder lifetime selects the complete original guest movie mix via AudioOut/SDL. SMG2 already dispatches audio after scene updates. No SMG1 scene reorder or THP callback addresses are installed. The direct path keeps its clock but is muted during movie playback and the bounded SDL tail drain. The shadow frame origin is rebased to delivered direct frames on return, rather than counting movie descriptors as direct output. Other AudioOut streams continue through SDL. Movie transitions and endpoint changes require in-game verification. Device errors log the compatibility path. Restart after changing devices for a fresh format negotiation and full stock timing if desired.
+
+## Provenance and limits
+
+The table is an independently designed 32-tap fractional-delay filter targeting a measured phase-averaged magnitude response. It uses 1024 phases, mirrored storage and 19 pitch banks. The input history introduces about 14 source samples of delay relative to the original interpolation. The output FIR adds 36 input frames (1.125 ms). Neither number is an end-to-end measurement. The stereo FIR uses the same taps and arithmetic order. No Nebula source, Nintendo assets, generated guest functions or recorded samples are included.
+
+The direct path targets Windows shared float32 at 48 kHz, stereo or six channels with a recognized speaker mask, and periods of 64 to 1024 frames. Other platforms use the existing backend. The native speaker query fix is independent of these preferences. Hardware and gameplay test coverage is documented in the review bundle. No assertion of physical latency parity is made.
+
+For optional aggregate diagnostics set LARECOMP_JDSP_STATS=1 for a test process. Inspect the session log at exit for device cadence, render times, model estimates, gaps, channel peaks before volume, guard failures and fallback messages. No raw samples are written by this option. Timing histograms have a bounded final bucket. A nonzero count there limits percentile precision. Scripted inputs, muting, diagnostic fixtures and hardware measurements are separate from regular playback.
