@@ -21,6 +21,7 @@ extern "C" {
 #include "../rt.h"
 #include "../saveimport.h"
 #include "../settings.h"
+#include "../jdsp.h"
 #include "../vk/signs.h"
 #include "menu.h"
 bool menu_is_open(void);
@@ -210,12 +211,32 @@ static Page buttons(bool) {
     p.rows.push_back(action("The keyboard's as they were", "All its keys back to where " PROJECT_NAME " has them.", [] { bind_reset(BIND_DEV_KEY), changed(); }));
     return p;
 }
-static Page sound(bool) {
+static Page sound(bool in_game) {
     Page p;
     p.name = "Sound";
     p.rows.push_back(slider("Volume", "", &g_settings.volume, 0, 1, 0.05f, [](float v) { return num(roundf(v * 100), "%"); }));
-    p.rows.push_back(choice("Speakers", "The game's sound is made for six speakers. Automatic: what your sound device has.", {"Automatic", "Stereo", "5.1", "7.1"},
+    const char *speaker_help = PROJECT_GAME == 1
+        ? "Automatic: uses your sound device's speaker configuration. Stereo: two-channel output. "
+          "5.1: the original Switch 4.0 surround mix in a 5.1 layout, with silent center and LFE channels. From the next start on."
+        : "The game's sound is made for six speakers. Automatic: what your sound device has.";
+    p.rows.push_back(choice("Speakers", speaker_help, {"Automatic", "Stereo", "5.1", "7.1"},
                             [] { return g_settings.speakers; }, [](int i) { g_settings.speakers = i; }));
+#if defined(_WIN32) && PROJECT_GAME == 1
+    p.rows.push_back(choice("Audio Quality",
+                            "Stock Switch: the original Switch audio through Hagi, with extra resampling and lower fidelity than on Wii. "
+                            "JDSP48 HQ: improves the original Wii audio with 32-tap interpolation and high-quality 48 kHz output, preserving Nintendo's sound character. "
+                            "Its more direct audio path bypasses Hagi's output resampling and minimizes the extra delay introduced in the Switch version, "
+                            "even with Low Latency Audio off. From the next start on.",
+                            {"Stock Switch", "JDSP48 HQ"}, [] { return g_settings.audio_quality; },
+                            [](int i) { g_settings.audio_quality = i; }));
+    p.rows.push_back(toggle("Low Latency Audio",
+                            "On: removes the extra audio delay introduced in the Switch version with JDSP48 HQ, restoring Wii-style synchronization between audio, rumble and graphics. "
+                            "Stock Switch may retain Hagi's internal delay. Off: extra buffering for compatibility; JDSP48 HQ still uses its faster audio path. From the next start on.",
+                            &g_settings.low_latency_audio));
+    if (in_game)
+        p.rows.push_back(heading(jdsp_active() ? (jdsp_low_latency() ? "Active: JDSP48 HQ / Low latency" : "Active: JDSP48 HQ / Standard")
+                                             : (jdsp_stock_low() ? "Active: Stock Switch / Reduced host buffer" : "Active: Stock Switch / Standard")));
+#endif
     return p;
 }
 static Page game_page(bool in_game) {
