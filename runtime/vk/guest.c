@@ -918,6 +918,7 @@ GUEST_VK("vkQueuePresentKHR", g_vkQueuePresentKHR) {
     }
     between_sweep();
     vk_prompts_frame();
+    extern uint32_t rt_jdsp_low(void);
     uint64_t due = pace_time(), tp = plat_now_ns();
     if (between_on() && !ENV("LARECOMP_UNCAPPED")) {
         present_between(idx, due);
@@ -925,14 +926,19 @@ GUEST_VK("vkQueuePresentKHR", g_vkQueuePresentKHR) {
         if (g_timeline) timeline_note("pace", 0, tp);
     } else {
         if (tape_on()) tape_present(), tape_done();
-        plat_sleep_until_ns(due);
-        if (g_timeline) timeline_note("pace", 0, tp);
+        const bool early = rt_jdsp_low() && game_speed() == 1;
+        if (!early) plat_sleep_until_ns(due);
+        if (!early && g_timeline) timeline_note("pace", 0, tp);
         show_wait(show_seq);
         static uint64_t last;  // (faster than 60 a second: those that can be seen, so V-Sync doesn't hold the game)
         if (game_speed() == 1 || plat_now_ns() - last > 14000000 || ENV("LARECOMP_SHOT_AT")) {
             last = plat_now_ns();
             Show p = game_picture(idx, total_frames + 1);
             draw_show(&p);
+        }
+        if (early) {
+            plat_sleep_until_ns(due);
+            if (g_timeline) timeline_note("pace", 0, tp);
         }
     }
     {   // for the frames after it
