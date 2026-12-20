@@ -90,11 +90,19 @@ uint64_t plat_now_ns(void) {
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x2
 #endif
 
+static __thread HANDLE sleep_timer;
+
+void plat_sleep_cleanup(void) {
+    if (sleep_timer) CloseHandle(sleep_timer);
+    sleep_timer = NULL;
+}
+
 void plat_sleep_until_ns(uint64_t t) {
-    static __thread HANDLE timer;
+    HANDLE timer = sleep_timer;
     if (!timer) {
         timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         if (!timer) timer = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS);
+        sleep_timer = timer;
     }
     for (;;) {
         uint64_t now = plat_now_ns();

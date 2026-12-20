@@ -30,6 +30,11 @@ void plat_mem_describe(uint64_t addr, char *buf, size_t n);
 // ---- time
 uint64_t plat_now_ns(void);                // monotonic
 void plat_sleep_until_ns(uint64_t t);      // precise wait for plat_now_ns() >= t
+#ifdef _WIN32
+void plat_sleep_cleanup(void);             // release the calling thread's waitable timer before exit
+#else
+static inline void plat_sleep_cleanup(void) {}
+#endif
 // The game's own sleeps (svcSleepThread, at most 50 ms). Hagi's threads - the one decoding the GPU's command stream, the
 // one feeding the GPU - look for work every 100 ns; a sleep that short takes 1 to 1.5 ms on Windows, and with a few
 // of those waits after one another Galaxy 2's file select ran at 36 FPS. So there a thread that just did something

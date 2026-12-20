@@ -1204,7 +1204,9 @@ static uint64_t drain_now_ns(void) {
 static bool wait_drain(SDL_AudioStream *st, int limit, int second_bytes, volatile bool *quit, Drain *d, const char *tag) {
     int q = SDL_GetAudioStreamQueued(st);
     if (d->stalled) {
-        if (q < d->prev_q || q <= limit) {  // (taking sound again)
+        // After our own clear the queue can be small but still growing. Don't mistake that for
+        // recovery and block for another 120 ms every second on a disconnected device.
+        if (q < d->prev_q || (q == d->prev_q && q <= limit)) {
             d->stalled = false;
             LOG("[%s] the audio device plays again\n", tag);
         } else {
@@ -1830,38 +1832,45 @@ static void audout_close(Service *s) {
 }
 
 
-// Buffers are copied into an SDL stream and released once the stream has drained below its target, so the
-// stream plays the role of the hardware queue. Without a device, buffers are released in real time.
+// The game mixes another block when we release one. SDL drains in device-sized bursts, and polling for
+// that on Windows can alternate 15 and 31 ms waits for 21 ms blocks. Pace releases by the source frames
+// instead, using the queue to prime the device and bound how far ahead of it we get.
 static void *audout_thread(void *arg) {
     AudioOut *a = arg;
     uint32_t ch = a->channels ? a->channels : 2;
-    int target = 0;
+    uint32_t rate = a->rate ? a->rate : 48000;
+    int period_bytes = 0;
     if (a->stream) {
         SDL_AudioSpec dev;
         int dev_frames = 0;
         if (!SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(a->stream), &dev, &dev_frames) || dev_frames <= 0)
             dev_frames = 1024;
-        target = 2 * dev_frames * 2 * (int)ch;  // bytes of s16 at the source rate (close enough at 48 kHz)
+        period_bytes = dev_frames * 2 * (int)ch;  // s16 at the source rate (close enough at 48 kHz)
     }
     Drain drain = {0};
+    uint64_t deadline = 0;
     while (!a->quit) {
         pthread_mutex_lock(&a->lock);
         uint64_t size = 0, tag = 0, data = 0;
         if (a->state == 0 && a->queued) { size = a->sizes[0]; tag = a->tags[0]; data = a->datas[0]; }
         pthread_mutex_unlock(&a->lock);
-        if (!size) { struct timespec ts = {0, 1000000}; nanosleep(&ts, NULL); continue; }
+        if (!size) { plat_sleep_until_ns(plat_now_ns() + 1000000); continue; }
         uint64_t frames = size / (2 * ch);
-        bool timed = !a->stream;
+        bool prime = false;
         if (a->stream) {
             apply_gain(a->stream);
             if (data) SDL_PutAudioStreamData(a->stream, (const void *)(uintptr_t)data, (int)size);
-            timed = wait_drain(a->stream, target, (int)(a->rate ? a->rate : 48000) * 2 * (int)ch, &a->quit, &drain, "audout");
+            int limit = 2 * period_bytes + 2 * (int)size;
+            if (!wait_drain(a->stream, limit, (int)rate * 2 * (int)ch, &a->quit, &drain, "audout")) {
+                int queued = SDL_GetAudioStreamQueued(a->stream);
+                prime = queued > 0 && (queued <= period_bytes || queued <= (int)size);
+            }
         }
-        if (timed) {
-            uint64_t ns = frames * 1000000000ull / (a->rate ? a->rate : 48000);
-            struct timespec ts = {(time_t)(ns / 1000000000ull), (long)(ns % 1000000000ull)};
-            nanosleep(&ts, NULL);
-        }
+        uint64_t now = plat_now_ns();
+        if (!deadline) deadline = now;
+        deadline += frames * 1000000000ull / rate;
+        if (prime || deadline <= now) deadline = now;  // don't catch up in a burst after a stall
+        else plat_sleep_until_ns(deadline);
         if (a->wav && data) { fwrite((const void *)(uintptr_t)data, 1, size, a->wav); a->wav_bytes += (uint32_t)size; }
         pthread_mutex_lock(&a->lock);
         if (a->queued && a->tags[0] == tag) {
@@ -1877,6 +1886,7 @@ static void *audout_thread(void *arg) {
         kernel_signal(a->event);
         pthread_mutex_unlock(&g_klock);
     }
+    plat_sleep_cleanup();  // a fresh thread for each movie in the attract loop
     return NULL;
 }
 

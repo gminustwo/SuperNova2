@@ -223,6 +223,18 @@ YOSHI_AIM = {
     },
 }
 
+# Hagi's mixer stretches a block when it runs short of samples. At six channels and a half-full
+# target, another 12288 samples give it one more 1024-frame block. Both allocations use this size.
+def mixer_capacity(gen, a):
+    assert gen.word(a) == 0x5288000B, f'{a:#x}: expected mov w11, #0x4000'
+    return 'c->x[11] = 0x7000u;'
+
+
+# Offsets verified for one build only, already relative to that build's main.
+VERSION_PATCHES = {
+    '4c4513d976582b4a': {0x78a00: mixer_capacity},  # Super Mario Galaxy 2 v1.4.0
+}
+
 GAMES = {  # main's build id (its first digits) -> its tables
     '0b4724e22d51a00b': [PICTURE['smg1'], RESOLUTION['smg1'], WARP['smg1'], TILT['smg1'], SKIP['smg1'], CHEATS['smg1'], MESSAGES['smg1']],
     'c3225b609ad4f3ba': [PICTURE['smg2'], RESOLUTION['smg2'], TILT['smg2'], SKIP['smg2'], CHEATS['smg2'], MESSAGES['smg2'], YOSHI_AIM['smg2']],
@@ -260,6 +272,8 @@ def select(build_id, base):
     VARIANTS.clear()
     HERE.clear()
     build = next((b for b in (*GAMES, *MOVED) if build_id.startswith(b)), None)
+    for off, f in VERSION_PATCHES.get(build, {}).items():
+        PATCHES[base + off] = f
     if build in MOVED:
         build, moved = MOVED[build]
         HERE.update(moved)
