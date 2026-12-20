@@ -9,6 +9,7 @@
 
 #include "../hle.h"
 #include "../settings.h"
+#include "../hle/game.h"
 #include "../ipc.h"
 
 // ------------------------------------------------------------------ audren: a CPU mixer modeled on
@@ -1151,6 +1152,26 @@ static const char *layout_name(int ch) { return ch == 8 ? "7.1" : ch == 6 ? "5.1
 
 // For the Audio tab: the channels the game's sound goes out on now and the output device's (0: no sound output).
 static int g_out_ch, g_device_ch;
+// Active route is independent from audren. The Nintendo question is about
+// the endpoint, not the number of channels in a queued AudioOut descriptor.
+// Both services follow SDL's default playback device.
+static int endpoint_channels(bool before_open) {
+    const char *muted = getenv("LARECOMP_NO_AUDIO");
+    if (muted && strcmp(muted, "0")) return 0;
+    if (!SDL_WasInit(SDL_INIT_AUDIO) &&
+        (!before_open || !SDL_InitSubSystem(SDL_INIT_AUDIO))) return 0;
+    SDL_AudioSpec actual;
+    if (!SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &actual, NULL)) return 0;
+    return actual.channels;
+}
+
+static int switch_output_channels(void) {
+    // SMG2 opens AudioOut without creating a renderer. Its JAS mode
+    // is selected at boot, before g_out_ch has ever been populated.
+    if (strcmp(game_info()->id, "smg2")) return g_out_ch >= 6 ? 6 : 2;
+    return g_settings.speakers != SPEAKERS_STEREO && endpoint_channels(true) >= 6 ? 6 : 2;
+}
+
 int audio_output_channels(int *device_ch) {
     if (device_ch) *device_ch = g_device_ch;
     return g_out_ch;
@@ -1707,7 +1728,7 @@ static void audio_device(Service *s, IpcReq *req, IpcResp *resp) {
     case 4: case 11: case 12: resp->copy_handles[resp->ncopy++] = new_event_handle(); break;
     // GetActiveChannelCount: 6 on surround speakers, as a Switch tells a game on a 5.1 TV (MPR asks once at boot and
     // mixes the same 5.1 either way - its sink takes six channels; checked 2026-11-06)
-    case 5: OUT(uint32_t, 0) = g_out_ch >= 6 ? 6 : 2; resp_size(resp, 4); break;
+    case 5: OUT(uint32_t, 0) = switch_output_channels(); resp_size(resp, 4); break;
     case 8: OUT(float, 0) = 1.0f; resp_size(resp, 4); break;
     default: {
         static uint32_t seen;
