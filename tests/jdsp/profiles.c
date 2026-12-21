@@ -21,6 +21,12 @@ int main(void) {
     assert(c.route == Character && c.next == 10);
     for (unsigned i = 1; i < sizeof known / sizeof known[0]; i++)
         assert(known[i-1].hash < known[i].hash);
+    // A nonzero predecessor means an AFC voice is already in progress.
+    // It must not reuse a music decision from the previous owner.
+    in[0] = 123;
+    assert(adaptive_voice(&h, &c, 10, 4096, 0, 80, 1, 1, in, out) && c.route == Stream);
+    assert(adaptive_voice(&h, &c, 11, 4096, 0, 80, 1, 0, in, out) && c.route == Character);
+    assert(!identify(in, 0));
+    assert(identify(in, 23) == Character);
     puts("PASS: profile selection, catalogue, silence, slot reuse, gap, guards and voice lifetime");
 }
-
