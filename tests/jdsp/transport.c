@@ -13,6 +13,17 @@ int main(void) {
     wake = CreateEventW(NULL, FALSE, FALSE, NULL);
     done = CreateEventW(NULL, FALSE, FALSE, NULL);
     assert(wake && done);
+    for (int quality = AUDIO_QUALITY_CLASSIC; quality < AUDIO_QUALITY_COUNT; ++quality) {
+        audio.profile = quality;
+        for (unsigned period = 64; period <= 1024; period += 32) {
+            audio.period = period;
+            audio.low = false;
+            const float (*table)[512][32] = music_table(audio.profile);
+            assert(reserve_frames() == 2 * period);
+            audio.low = true;
+            assert(!reserve_frames() && table == music_table(audio.profile));
+        }
+    }
     audio.active = true;
     audio.gain = 1;
     audio.low = true;

@@ -42,9 +42,9 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert saved.count(key+" = ") == 1
     check(None, (1, 1, 0))
     check("speakers = 5.1", (1, 1, 2))
-    check("speakers = ?\naudio_quality = ?\nlow_latency_audio = 27", (0, 0, 0))
-    for q, quality in enumerate(("stock", "jdsp48_hq")):
+    check("speakers = ?\naudio_quality = ?\nlow_latency_audio = 27", (1, 0, 0))
+    for q, quality in enumerate(("stock", "jdsp48_hq", "wii_hq", "wii_clarity")):
         for low in (0, 1):
             for i, speakers in enumerate(("auto", "stereo", "5.1")):
                 check(f"audio_quality = {quality}\nlow_latency_audio = {low}\nspeakers = {speakers}", (q, low, i))
-print("PASS: audio patch selection, INI defaults, legacy, invalid and 12 round trips")
+print("PASS: audio patch selection, INI defaults, legacy, invalid and 24 round trips")
