@@ -22,6 +22,7 @@
 #include "../hle.h"
 #include "../platform.h"
 #include "../settings.h"
+#include "../jdsp.h"
 
 #define MOVIE_EOS 4u
 
@@ -404,6 +405,7 @@ typedef struct {
     bool eos_pending;
     int64_t eos_time;
     bool stopped;  // Stop / destroyed: no more events (see dec_stop)
+    bool jdsp_video_started;  // balanced across Start, Stop and destruction
 
     int next_out;     // the output buffer after the last one used (emit_frame: round the ring)
     pthread_mutex_t lock;
@@ -504,6 +506,10 @@ static void dec_start(Cpu *c) {
     Decoder *d = self_state(c);
     pthread_mutex_lock(&d->lock);
     d->stopped = false;
+    if (d->video && !d->jdsp_video_started) {
+        d->jdsp_video_started = true;
+        jdsp_movie_video(true);
+    }
     pthread_mutex_unlock(&d->lock);
     dec_signal(c, d, 0);  // all input buffers are free
     c->x[0] = 0;
@@ -521,6 +527,10 @@ static void dec_stop(Cpu *c) {
     pthread_mutex_lock(&d->lock);
     if (!d->stopped) {
         d->stopped = true;
+        if (d->jdsp_video_started) {
+            d->jdsp_video_started = false;
+            jdsp_movie_video(false);
+        }
         LOG("[movie] decoder %s stopped\n", d->video ? "video" : "audio");
         uint64_t saved[8];
         memcpy(saved, c->x, sizeof saved);

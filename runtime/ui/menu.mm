@@ -21,6 +21,7 @@ extern "C" {
 #include "../rt.h"
 #include "../saveimport.h"
 #include "../settings.h"
+#include "../jdsp.h"
 #include "../vk/signs.h"
 #include "menu.h"
 bool menu_is_open(void);
@@ -210,12 +211,43 @@ static Page buttons(bool) {
     p.rows.push_back(action("The keyboard's as they were", "All its keys back to where " PROJECT_NAME " has them.", [] { bind_reset(BIND_DEV_KEY), changed(); }));
     return p;
 }
-static Page sound(bool) {
+static Page sound(bool in_game) {
     Page p;
     p.name = "Sound";
     p.rows.push_back(slider("Volume", "", &g_settings.volume, 0, 1, 0.05f, [](float v) { return num(roundf(v * 100), "%"); }));
-    p.rows.push_back(choice("Speakers", "The game's sound is made for six speakers. Automatic: what your sound device has.", {"Automatic", "Stereo", "5.1", "7.1"},
+    const char *speaker_help = PROJECT_GAME == 1
+        ? "Automatic: uses your sound device's speaker configuration. Stereo: two-channel output. "
+          "5.1: the original Switch 4.0 surround mix in a 5.1 layout, with silent center and LFE channels. From the next start on."
+        : "The game's sound is made for six speakers. Automatic: what your sound device has.";
+    p.rows.push_back(choice("Speakers", speaker_help, {"Automatic", "Stereo", "5.1", "7.1"},
                             [] { return g_settings.speakers; }, [](int i) { g_settings.speakers = i; }));
+#if defined(_WIN32) && PROJECT_GAME == 1
+    static const char *const descriptions[] = {
+        "Original Switch audio with Hagi processing. Stock Switch may retain Hagi's internal delay.",
+        "Preserves the Wii's characteristic high-frequency roll-off using improved interpolation.",
+        "Preserves the original detail and brilliance of the music source files while retaining a softer Wii-style sound character for sound effects and voices.",
+        "Frequency-optimized interpolation for enhanced clarity with controlled high frequencies across all sounds.",
+    };
+    std::string help = descriptions[g_settings.audio_quality];
+    if (g_settings.audio_quality != AUDIO_QUALITY_STOCK)
+        help += "\n\nAll Wii audio modes feature high-quality 32-tap interpolation, adaptive anti-aliasing and 48 kHz output. "
+                "Bypassing Hagi resampling significantly reduces audio latency, while enabling Low Latency Audio minimizes "
+                "additional buffering for even more responsive playback on supported systems.";
+    help += "\n\nApplies on restart. Unsupported systems and game versions use Stock Switch.";
+    p.rows.push_back(choice("Audio Quality", help.c_str(),
+                            {"Stock Switch", "Wii Classic+", "Wii HQ", "Wii Clarity"}, [] { return g_settings.audio_quality; },
+                            [](int i) { g_settings.audio_quality = i; }));
+    p.rows.push_back(toggle("Low Latency Audio",
+                            "On removes the extra compatibility buffer on supported systems. Off keeps two extra device periods in all Wii modes. "
+                            "Both use the same fast audio path and sound quality. Stock Switch may retain Hagi's internal delay. Applies on restart.",
+                            &g_settings.low_latency_audio));
+    if (in_game) {
+        std::string active = std::string("Active: ") + jdsp_profile_name();
+        active += jdsp_active() ? (jdsp_low_latency() ? " / Low latency" : " / Standard")
+                                : (jdsp_stock_low() ? " / Reduced host buffer" : " / Standard");
+        p.rows.push_back(heading(active.c_str()));
+    }
+#endif
     return p;
 }
 static Page game_page(bool in_game) {
