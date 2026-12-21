@@ -181,6 +181,7 @@ static void prioritize(void) {
     raised = true;
 }
 #include "platform/jdsp_wasapi.h"
+#include "jdsp/star_tail.h"
 
 void jdsp_late(void) { ++late; }
 void jdsp_device_lost(unsigned error) {
@@ -366,6 +367,10 @@ void jdsp_boot(const char *exefs) {
     boot_thread = GetCurrentThreadId();
     audio.period = spec[0];
     atomic_store(&audio.demand, startup_frames());
+    char bank[1400];
+    int len = snprintf(bank, sizeof bank, "%s/../romfs/AudioRes/Waves/B74take_27.aw", exefs);
+    if (len < 0 || (size_t)len >= sizeof bank || !star_load(bank))
+        LOG("[jdsp] Power Star bank unavailable or modified, keeping guest jingle duration\n");
     atomic_store(&audio.active, true);
     LOG("[jdsp] JDSP48 HQ, low latency %d, mix %d, endpoint %u\n", audio.low, audio.stereo_mode ? 2 : 4, spec[1]);
     LOG("[jdsp] audio fix 1: single-tick clock, reserve %llu frames, decoder-owned movie route\n",
@@ -467,6 +472,9 @@ void rt_jdsp_tick(Cpu *c, uint32_t op) {
         }
         tick8(&audio.surround, bus, block);
     }
+#ifdef _WIN32
+    star_tail(block);
+#endif
     for (int i = 0; i < 120; i++)
         memcpy(audio.samples[(end + i) % CAP], block[i], sizeof block[i]);
     ++audio.tick;
