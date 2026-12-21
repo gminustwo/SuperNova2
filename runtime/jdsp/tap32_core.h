@@ -28,9 +28,9 @@ static inline int v32_round(double x) {
     return t + ((f > 0.5 || (f == 0.5 && (t & 1))) ? (x < 0 ? -1 : 1) : 0);
 }
 
-static inline int v32_render(V32History *h, uint32_t tick, uint32_t pitch,
+static inline int v32_render_using(V32History *h, uint32_t tick, uint32_t pitch,
                             uint32_t phase, uint32_t len, int restart,
-                            const int16_t *in, int16_t *out) {
+                            const int16_t *in, int16_t *out, const float table[19][512][32]) {
     if (!pitch || pitch >= 16384u || phase >= 4096u || len > 320u ||
         len != ((phase + pitch*80u) >> 12) || !in || !out) return 0;
     const int reset=h->next!=tick || restart || memcmp(h->prev+28,in,8)!=0;
@@ -43,7 +43,7 @@ static inline int v32_render(V32History *h, uint32_t tick, uint32_t pitch,
         uint32_t p=phase+pitch*i;
         unsigned frac=(p&4095u)>>2, mirror=frac>=512u;
         if(mirror)frac=1023u-frac;
-        const float *a=lut32[bank][frac], *b=lut32[bank+1][frac];
+        const float *a=table[bank][frac], *b=table[bank+1][frac];
         const int16_t *s=src+(p>>12);
         double y=0,z=0;
         if(!mirror){
@@ -59,5 +59,9 @@ static inline int v32_render(V32History *h, uint32_t tick, uint32_t pitch,
     memcpy(h->prev,src+len,sizeof h->prev);
     h->next=tick+1u; memcpy(out,dst,sizeof dst);
     return 1+reset;
+}
+static inline int v32_render(V32History *h, uint32_t tick, uint32_t pitch, uint32_t phase,
+                            uint32_t len, int restart, const int16_t *in, int16_t *out) {
+    return v32_render_using(h, tick, pitch, phase, len, restart, in, out, lut32);
 }
 #endif

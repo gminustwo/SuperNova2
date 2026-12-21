@@ -25,7 +25,7 @@ Settings g_settings = {
     .gamma = 1.0f,
     .volume = 1.0f,
     .reverb = true,
-    .audio_quality = AUDIO_QUALITY_JDSP48_HQ,
+    .audio_quality = AUDIO_QUALITY_CLASSIC,
     .low_latency_audio = true,
     .deadzone = {0.05f, 0.05f},
     .rumble = true,
@@ -103,7 +103,7 @@ static int one_of(const char *val, const char *const *names, int n) {
     for (int i = 0; i < n; i++) if (!strcmp(val, names[i])) return i;
     return 0;
 }
-static const char *const k_audio_quality[AUDIO_QUALITY_COUNT] = {"stock", "jdsp48_hq"};
+static const char *const k_audio_quality[AUDIO_QUALITY_COUNT] = {"stock", "jdsp48_hq", "wii_hq", "wii_clarity"};
 static const char *const k_vsync[] = {"mailbox", "fifo", "fifo_relaxed", "immediate"}, *const k_tilt[] = {"no_gyro", "always", "never"},
                   *const k_speakers[SPEAKERS_COUNT] = {"auto", "stereo", "5.1", "7.1"}, *const k_face[FACE_COUNT] = {"labels", "nintendo"},
                   *const k_icons[] = {"auto", "switch", "xbox", "playstation", "keys"}, *const k_yoshi_aim[] = {"off", "light", "strong"};
@@ -142,7 +142,11 @@ void settings_load(void) {
         KEY("volume") s->volume = within(v, 0, 1);
         KEY("reverb") s->reverb = n != 0;
         KEY("speakers") s->speakers = one_of(val, k_speakers, SPEAKERS_COUNT);
-        KEY("audio_quality") s->audio_quality = one_of(val, k_audio_quality, AUDIO_QUALITY_COUNT);
+        KEY("audio_quality") {
+            s->audio_quality = AUDIO_QUALITY_CLASSIC;
+            for (int i = 0; i < AUDIO_QUALITY_COUNT; ++i)
+                if (!strcmp(val, k_audio_quality[i])) s->audio_quality = i;
+        }
         KEY("low_latency_audio") s->low_latency_audio = !strcmp(val, "1");
         KEY("deadzone_left") s->deadzone[0] = within(v, 0, DEADZONE_MAX);
         KEY("deadzone_right") s->deadzone[1] = within(v, 0, DEADZONE_MAX);
@@ -206,7 +210,7 @@ static void write_settings(void *o) {
     put(o, "gamma = %.2f\nhdr = %d\nhdr_peak = %.0f\nhdr_white = %.0f\nhdr_boost = %.2f\n", s->gamma, s->hdr, s->hdr_peak, s->hdr_white, s->hdr_boost);
     put(o, "volume = %.2f\nreverb = %d\nspeakers = %s\n", s->volume, s->reverb, k_speakers[s->speakers & 3]);
     put(o, "audio_quality = %s\nlow_latency_audio = %d\n",
-        k_audio_quality[(unsigned)s->audio_quality < AUDIO_QUALITY_COUNT ? s->audio_quality : AUDIO_QUALITY_STOCK],
+        k_audio_quality[(unsigned)s->audio_quality < AUDIO_QUALITY_COUNT ? s->audio_quality : AUDIO_QUALITY_CLASSIC],
         s->low_latency_audio);
     put(o, "deadzone_left = %.2f\ndeadzone_right = %.2f\nface_buttons = %s\n", s->deadzone[0], s->deadzone[1], k_face[s->face_buttons & 1]);
     put(o, "button_icons = %s\n", k_icons[(unsigned)s->button_icons < 5 ? s->button_icons : 0]);

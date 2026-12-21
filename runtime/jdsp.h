@@ -4,6 +4,7 @@
 void jdsp_boot(const char *exefs);
 void jdsp_stock_meter(const short *s, unsigned frames, unsigned channels);
 bool jdsp_active(void);
+const char *jdsp_profile_name(void);
 int jdsp_channels(void);
 void jdsp_report(void);
 bool jdsp_stock_low(void);

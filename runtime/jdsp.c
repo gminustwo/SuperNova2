@@ -5,7 +5,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <SDL3/SDL.h>
-#include "jdsp/tap32_core.h"
+#include "jdsp/profiles.h"
 #include "jdsp/fir_stereo.h"
 #undef D8
 
@@ -13,6 +13,8 @@
 // Capacity protects against bursts, it does not set the requested lead.
 enum { CAP = 8192 };
 static struct {
+    int profile;
+    Choice choices[256];
     V32History history[256];
     Fir8 surround;
     FirStereo stereo;
@@ -160,6 +162,12 @@ static void jdsp_stats(void) {
 // user's buffering preference. Both HQ modes use the validated single-tick
 // schedule. The allocation remains fixed until reboot even after fallback.
 uint32_t rt_jdsp_low(void) { return audio.paced; }
+const char *jdsp_profile_name(void) {
+    if (!jdsp_active()) return "Stock Switch";
+    if (audio.profile == AUDIO_QUALITY_ADAPTIVE) return "Wii HQ";
+    if (audio.profile == AUDIO_QUALITY_CLARITY) return "Wii Clarity";
+    return "Wii Classic+";
+}
 bool jdsp_low_latency(void) { return audio.low; }
 bool jdsp_stock_low(void) { return audio.stock_low; }
 bool jdsp_active(void) { return atomic_load(&audio.active); }
@@ -343,7 +351,8 @@ void jdsp_boot(const char *exefs) {
         LOG("[jdsp] unrecognized build, Stock Switch only\n");
         return;
     }
-    if (g_settings.audio_quality != AUDIO_QUALITY_JDSP48_HQ) {
+    audio.profile = g_settings.audio_quality;
+    if (audio.profile <= AUDIO_QUALITY_STOCK || audio.profile >= AUDIO_QUALITY_COUNT) {
         audio.stock_low = g_settings.low_latency_audio;
         LOG("[jdsp] Stock Switch, reduced host buffering %d\n", audio.stock_low);
         return;
@@ -369,10 +378,10 @@ void jdsp_boot(const char *exefs) {
     atomic_store(&audio.demand, startup_frames());
     char bank[1400];
     int len = snprintf(bank, sizeof bank, "%s/../romfs/AudioRes/Waves/B74take_27.aw", exefs);
-    if (len < 0 || (size_t)len >= sizeof bank || !star_load(bank))
+    if (len < 0 || (size_t)len >= sizeof bank || !star_load(bank, music_table(audio.profile)))
         LOG("[jdsp] Power Star bank unavailable or modified, keeping guest jingle duration\n");
     atomic_store(&audio.active, true);
-    LOG("[jdsp] JDSP48 HQ, low latency %d, mix %d, endpoint %u\n", audio.low, audio.stereo_mode ? 2 : 4, spec[1]);
+    LOG("[jdsp] %s, low latency %d, mix %d, endpoint %u\n", jdsp_profile_name(), audio.low, audio.stereo_mode ? 2 : 4, spec[1]);
     LOG("[jdsp] audio fix 1: single-tick clock, reserve %llu frames, decoder-owned movie route\n",
         (unsigned long long)reserve_frames());
 }
@@ -403,7 +412,12 @@ static void voice(Cpu *c, bool pcm) {
     }
     const int16_t *src = (const int16_t *)(uintptr_t)(pcm ? c->x[2] : c->sp);
     int16_t *dst = (int16_t *)(uintptr_t)c->x[pcm ? 1 : 20];
-    if (!v32_render(audio.history + slot, audio.tick, pitch, phase, len, LD16(j + 0x1288) != 0, src, dst))
+    V32History *history = audio.history + slot;
+    const int restart = LD16(j + 0x1288) != 0;
+    const int ok = audio.profile == AUDIO_QUALITY_ADAPTIVE
+        ? adaptive_voice(history, &audio.choices[slot], audio.tick, pitch, phase, len, restart, pcm, src, dst)
+        : v32_render_using(history, audio.tick, pitch, phase, len, restart, src, dst, music_table(audio.profile));
+    if (!ok)
         audio.guards++;
     else if (pcm)
         audio.pcm++;

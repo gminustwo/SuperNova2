@@ -1,4 +1,4 @@
-// Super Mario Galaxy 2 v1.4.0, JDSP48 HQ only. Build a short reference
+// Super Mario Galaxy 2 v1.4.0, enhanced audio. Build a short reference
 // from the player's own non-looping Power Star waves (66/67) at boot.
 // Only the guest producer touches the matching state during playback.
 #pragma once
@@ -49,7 +49,7 @@ static struct {
     double gain[2];
 } star_state;
 
-static int star_load(const char *file) {
+static int star_load(const char *file, const float table[19][512][32]) {
     memset(&star_state, 0, sizeof star_state);
     FILE *f = fopen(file, "rb");
     if (!f)
@@ -83,7 +83,7 @@ static int star_load(const char *file) {
         short bus[160], tmp[80];
         float block[120][2];
         for (int c = 0; c < 2; c++) {
-            if (!v32_render(h + c, k, 4092, phase, len, k == StarFirst - 2, wave[c] + (pos >> 12), tmp)) {
+            if (!v32_render_using(h + c, k, 4092, phase, len, k == StarFirst - 2, wave[c] + (pos >> 12), tmp, table)) {
                 free(wave);
                 return 0;
             }
