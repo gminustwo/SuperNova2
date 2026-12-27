@@ -28,6 +28,7 @@
 typedef struct {
     VkRenderPassBeginInfo bi;  // the pass being recorded (its clear values aren't kept: the twin loads)
     bool in_pass, suspended, query;
+    uint32_t mark;  // the pass's number (device.c vk_mark_pass)
     float kx, ky;              // the pass's target over the game's (scale.c)
     VkViewport vp;             // as the game set them, and whether the GPU has them (for this pass's scale)
     VkRect2D sc;
@@ -283,6 +284,8 @@ GUEST_VK("vkCmdBeginRenderPass", g_vkCmdBeginRenderPass) {
         LOG("[frame] pass into %s%s%s, area %d,%d %ux%u, %u clears\n", b1, b2[0] ? " + " : "", b2, bi->renderArea.offset.x, bi->renderArea.offset.y,
             bi->renderArea.extent.width, bi->renderArea.extent.height, bi->clearValueCount);
     }
+    const GuestFb *into = vk_guest_get((uint64_t)bi->framebuffer);
+    s->mark = vk_mark_pass(cb, into && into->n > 0 && into->view[0] ? into->view[0]->format : VK_FORMAT_UNDEFINED, at.renderArea.extent.width, at.renderArea.extent.height);
     vkCmdBeginRenderPass(cb, &at, A(VkSubpassContents, 2));
 }
 GUEST_VK("vkCmdEndRenderPass", g_vkCmdEndRenderPass) {
@@ -292,6 +295,7 @@ GUEST_VK("vkCmdEndRenderPass", g_vkCmdEndRenderPass) {
     if (s->in_pass && !s->suspended) {
         vkCmdEndRenderPass(cb);
         vk_full_barrier(cb);  // (what it drew, read by what comes next: the layouts' transitions used to order them)
+        vk_mark_done(cb, s->mark);
     }
     s->in_pass = s->suspended = false;
 }

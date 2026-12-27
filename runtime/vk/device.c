@@ -169,11 +169,53 @@ const char *vk_api_status(void) {
     return s;
 }
 
+// Which of the game's passes the GPU was at, for a lost device's report (issue #5): it writes each one's number into the host's
+// memory as it gets there and as it's through. On Intel's GPUs, whose drivers say nothing more (LARECOMP_GPU_MARKS=1: any,
+// with a line every 10 s; 0: none)
+#define MARKS 1024
+static struct { uint32_t format, w, h; uint64_t frame; } marks[MARKS];
+static VkHostBuf mark_buf;
+static bool marking(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_GPU_MARKS");
+        on = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x8086;
+        if (on) {
+            mark_buf = vk_host_buffer(64, VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+            memset(mark_buf.ptr, 0, 64);
+        }
+    }
+    return on;
+}
+static void marks_report(void) {
+    if (!mark_buf.ptr) return;
+    const uint32_t at = ((volatile uint32_t *)mark_buf.ptr)[0], done = ((volatile uint32_t *)mark_buf.ptr)[1];
+    LOG("[vk] the GPU came to pass %u (format %u, %ux%u, frame %llu) and was through with %u (format %u, %ux%u, frame %llu)\n", at,
+        marks[at % MARKS].format, marks[at % MARKS].w, marks[at % MARKS].h, (unsigned long long)marks[at % MARKS].frame, done,
+        marks[done % MARKS].format, marks[done % MARKS].w, marks[done % MARKS].h, (unsigned long long)marks[done % MARKS].frame);
+}
+uint32_t vk_mark_pass(VkCommandBuffer cb, VkFormat format, uint32_t w, uint32_t h) {
+    static _Atomic uint32_t next;
+    static uint64_t said;
+    if (!marking()) return 0;
+    uint32_t n = ++next;
+    if (!n) n = ++next;
+    marks[n % MARKS].format = format, marks[n % MARKS].w = w, marks[n % MARKS].h = h, marks[n % MARKS].frame = renderer_present_count();
+    vkCmdFillBuffer(cb, mark_buf.buf, 0, 4, n);
+    if (getenv("LARECOMP_GPU_MARKS") && plat_now_ns() - said > 10000000000ull) said = plat_now_ns(), marks_report();
+    return n;
+}
+void vk_mark_done(VkCommandBuffer cb, uint32_t pass) {
+    if (pass) vkCmdFillBuffer(cb, mark_buf.buf, 4, 4, pass);
+}
+
 static bool g_fault_ext;
 // After VK_ERROR_DEVICE_LOST: what the driver says faulted (VK_EXT_device_fault), into the log
 void vk_device_fault_report(void) {
     static int once;
-    if (once++ || !g_fault_ext) return;
+    if (once++) return;
+    marks_report();
+    if (!g_fault_ext) return;
     PFN_vkGetDeviceFaultInfoEXT get = (PFN_vkGetDeviceFaultInfoEXT)vkGetDeviceProcAddr(g_vk.dev, "vkGetDeviceFaultInfoEXT");
     if (!get) return;
     VkDeviceFaultCountsEXT c = {.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
