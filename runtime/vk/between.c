@@ -589,6 +589,13 @@ void between_sweep(void) {
     }
     pthread_mutex_unlock(&gone_lock);
 }
+static bool just_gone(VkImageView view) {  // (this frame may have been drawn with it)
+    bool is = false;
+    pthread_mutex_lock(&gone_lock);
+    for (uint32_t i = 0; i < ngone && !is; i++) is = gone[i].view == view && renderer_present_count() < gone[i].frame + 3;
+    pthread_mutex_unlock(&gone_lock);
+    return is;
+}
 void between_image_gone(GuestImage *g) { drop(g->shadow, g->shadow_mem, VK_NULL_HANDLE, VK_NULL_HANDLE), g->shadow = VK_NULL_HANDLE; }
 void between_view_gone(GuestView *v) { drop(VK_NULL_HANDLE, VK_NULL_HANDLE, v->shadow, VK_NULL_HANDLE); }
 void between_framebuffer_gone(GuestFb *f) { drop(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, f->shadow); }
@@ -685,6 +692,21 @@ static VkDescriptorSet set_new(Replayer *s, VkDescriptorSetLayout layout) {
     }
 }
 
+// Whether a set's picture is still there. Most sets start as a copy of the one before, so where the shader doesn't look they
+// may name one of the stage before, destroyed since: no matter to the game, but a set written anew with that stopped NVIDIA's
+// driver (vkUpdateDescriptorSets, reading 0x1c8 or 0x2c8: SuperNova2 issue 14, above 60 pictures a second)
+static bool entry_lives(const SetEntry *e) {
+    if (e->type > VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || !e->img.imageView) return true;
+    return vk_guest_get((uint64_t)e->img.imageView) || just_gone(e->img.imageView);
+}
+static const SetEntry *entry_in_place(const SetCopy *g, const SetEntry *e) {  // another of the set's, or none
+    static uint32_t said;
+    if (said++ < 3) LOG("[between] a set names a picture that's gone (binding %u, %u): another in its place\n", e->binding, e->at);
+    for (uint32_t i = 0; i < g->n; i++)
+        if (g->e[i].type == e->type && g->e[i].img.imageView && entry_lives(&g->e[i])) return &g->e[i];
+    return NULL;
+}
+
 // One picture: the tape again, its draws t of the way. out: an image of the window's picture's size, or nothing drawn
 static GuestImage *play(Replayer *s, const Tape *t, const Frame *f, const Frame *was, float part) {
     VkCommandBuffer cb = s->cb;
@@ -767,16 +789,19 @@ static GuestImage *play(Replayer *s, const Tape *t, const Frame *f, const Frame 
                 VkDescriptorSet d = set_new(s, g->layout);
                 VkWriteDescriptorSet w[SET_BINDINGS * SET_COUNT];
                 VkDescriptorImageInfo img[SET_BINDINGS * SET_COUNT];
-                for (uint32_t q = 0; q < g->n; q++) {
-                    const SetEntry *e = &g->e[q];
+                uint32_t nw = 0;
+                for (uint32_t x = 0; x < g->n; x++) {
+                    const SetEntry *e = &g->e[x], *in_place = entry_lives(e) ? e : entry_in_place(g, e);
+                    if (!in_place) continue;
+                    const uint32_t q = nw++;
                     w[q] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = d, .dstBinding = e->binding,
                                                   .dstArrayElement = e->at, .descriptorCount = 1, .descriptorType = e->type};
                     if (e->type <= VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
-                        img[q] = e->img;
+                        img[q] = in_place->img;
                         img[q].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-                        GuestView *v = e->img.imageView ? vk_guest_get((uint64_t)e->img.imageView) : NULL;
+                        GuestView *v = img[q].imageView ? vk_guest_get((uint64_t)img[q].imageView) : NULL;
                         if (v && v->img && v->img->shadow && v->img->drawn == replay) img[q].imageView = shadow_view(v);
-                        else if (v) img[q].imageView = vk_scale_view(e->img.imageView);
+                        else if (v) img[q].imageView = vk_scale_view(img[q].imageView);
                         w[q].pImageInfo = &img[q];
                         continue;
                     }
@@ -787,7 +812,7 @@ static GuestImage *play(Replayer *s, const Tape *t, const Frame *f, const Frame 
                     else if (e->binding == 2 && e->at < r->nd) w[q].pBufferInfo = &bl.dtx[e->at];
                     else if (e->binding == 3 && r->light) w[q].pBufferInfo = &bl.lit;
                 }
-                vkUpdateDescriptorSets(g_vk.dev, g->n, w, 0, NULL);
+                vkUpdateDescriptorSets(g_vk.dev, nw, w, 0, NULL);
                 vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe->layout, k, 1, &d, 0, NULL);
                 have[k] = g;
             }
