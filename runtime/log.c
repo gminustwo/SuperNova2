@@ -388,6 +388,13 @@ void log_crash_sync(void) {
     if (n > 0) file_write(line, (size_t)n);
 }
 
+void log_pass_on(const char *line) {
+    static char said[600];
+    if (!g_direct || !strcmp(said, line)) return;  // (a report's last line comes twice, where it took long)
+    snprintf(said, sizeof said, "%s", line);
+    tee_write(line, strlen(line));
+}
+
 void log_finish(const char *how) {
     if (!g_on || g_finished || g_direct) return;
     g_finished = 1;
@@ -1024,6 +1031,19 @@ const char *log_gpu_memory(void) {
     return out;
 }
 
+// ---------------------------------------------------------------- [slow]
+// A frame that took over 100 ms (LARECOMP_SLOW_MS; ten a minute at most): which of the game's threads had the console's
+// cores meanwhile
+static void slow_frame(double ms, double now) {
+    static double limit, minute;
+    static int said;
+    if (!limit) limit = getenv("LARECOMP_SLOW_MS") ? atof(getenv("LARECOMP_SLOW_MS")) : 100.0;
+    char who[700];
+    kernel_core_loads(ms > limit ? who : NULL, sizeof who);  // (each frame: it counts from the last call)
+    if (now - minute > 60) minute = now, said = 0;
+    if (ms > limit && (said++ < 10 || getenv("LARECOMP_SLOW_MS"))) fprintf(stderr, "[slow] a frame of %.0f ms: %s\n", ms, who);
+}
+
 // ---------------------------------------------------------------- [perf]
 // Every 30 s of presented frames: the frame rate, the average and worst time between frames, how many took over
 // 25 ms and over 100 ms, and memory. (The presenter's thread: runtime/vk/device.c, each frame.)
@@ -1034,6 +1054,7 @@ void log_frame_presented(void) {
     if (!last) { last = since = now; return; }
     const double d = now - last;
     last = now;
+    slow_frame(d * 1000, now);
     if (d > 2.0) {  // (a pause: the game stopped presenting - a loading screen, the menu - not a frame)
         since = now, worst = sum = 0, frames = over25 = over100 = 0;
         return;

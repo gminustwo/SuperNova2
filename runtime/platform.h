@@ -37,6 +37,8 @@ void plat_sleep_until_ns(uint64_t t);      // precise wait for plat_now_ns() >= 
 void plat_sleep_guest(uint64_t ns);
 void plat_thread_realtime(uint64_t period_ns);  // periodic timing thread (vsync): don't coalesce its timers
 void plat_thread_background(void);  // work that can wait (shader builds): the game's threads come first
+// The game's threads: ahead of other programs' (on a busy PC, each of the console's cores waits for the thread that has it)
+void plat_thread_game(void);
 // The calling thread is one of the frame's critical threads: on Windows, no power throttling (EcoQoS) for it and, on a
 // hybrid CPU, a preference for the performance cores (selected CPU sets; LARECOMP_PCORE=0: off). Elsewhere a no-op.
 enum { PLAT_PERF_GAME, PLAT_PERF_RENDER, PLAT_PERF_VSYNC };

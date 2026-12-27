@@ -68,6 +68,7 @@ void plat_thread_realtime(uint64_t period_ns) {
                       THREAD_TIME_CONSTRAINT_POLICY_COUNT);
 }
 
+void plat_thread_game(void) { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0); }
 void plat_thread_background(void) { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0); }
 
 bool plat_exe_path(char *buf, size_t size) {

@@ -32,6 +32,7 @@ typedef struct {
     bool linear;
     VkDeviceMemory mem;  // (linear ones: where they are, for what the game writes into them - prompts.c)
     VkDeviceSize at;
+    VkDeviceMemory own_mem;  // (guest.c vkBindImageMemory: where it is instead, if this GPU doesn't take it there)
     // a target's twin at the internal resolution (scale.c)
     VkImage twin;
     VkDeviceMemory twin_mem;

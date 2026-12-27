@@ -18,6 +18,7 @@
 #include "../hle/skip.h"
 #include "../settings.h"
 #include "../ui/menu.h"
+#include "../kernel.h"
 #include "../log.h"
 #include "../platform.h"
 #include "guest.h"
@@ -51,6 +52,28 @@ static void *host_proc(const char *name) {
     }
 
 #define A(type, i) ((type)(uintptr_t)c->x[i])
+
+// The game carries on with a stand-in where the driver refuses something: the log says so
+static uint32_t said_no(const char *what, VkResult r) {
+    static _Atomic int n;
+    if (r < 0 && n++ < 40) LOG("[gvk] %s: refused by the driver (%d)\n", what, r);
+    return (uint32_t)r;
+}
+
+// (test) LARECOMP_VK_MEMORY=<type>: the memory as a GTX 650's driver offers it (issue #9): seven kinds the CPU can't see, two
+// of the GPU's own (7 and 8), none of which it can write; pictures are only allowed in <type>
+static uint32_t old_memory(void) {
+    static int t = -1;
+    if (t < 0) { const char *e = getenv("LARECOMP_VK_MEMORY"); t = e ? atoi(e) & 31 : 0; }
+    return (uint32_t)t;
+}
+static uint32_t real_type(uint32_t type) {
+    if (!old_memory()) return type;
+    const VkMemoryPropertyFlags f = type < 7 ? 0 : type < 9 ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : type == 9 ? 6 : type == 10 ? 0xe : 7;
+    for (uint32_t i = 0; i < g_vk.mem.memoryTypeCount; i++)
+        if (g_vk.mem.memoryTypes[i].propertyFlags == f) return i;
+    return 0;
+}
 
 // ================================================================== instance and device
 GUEST_VK("vkGetInstanceProcAddr", g_vkGetInstanceProcAddr) {
@@ -95,6 +118,11 @@ GUEST_VK("vkGetPhysicalDeviceProperties", g_vkGetPhysicalDeviceProperties) { *A(
 GUEST_VK("vkGetPhysicalDeviceFeatures", g_vkGetPhysicalDeviceFeatures) { *A(VkPhysicalDeviceFeatures *, 1) = g_vk.features; }
 GUEST_VK("vkGetPhysicalDeviceMemoryProperties", g_vkGetPhysicalDeviceMemoryProperties) {
     *A(VkPhysicalDeviceMemoryProperties *, 1) = g_vk.mem;
+    if (old_memory()) {
+        VkPhysicalDeviceMemoryProperties *m = A(VkPhysicalDeviceMemoryProperties *, 1);
+        m->memoryTypeCount = getenv("LARECOMP_VK_MEMORY_BAR") ? 12 : 11;
+        for (uint32_t i = 0; i < 12; i++) m->memoryTypes[i] = g_vk.mem.memoryTypes[real_type(i)];
+    }
     static int once;
     if (once++) return;
     for (uint32_t i = 0; i < g_vk.mem.memoryTypeCount; i++)
@@ -153,6 +181,7 @@ GUEST_VK("vkQueueSubmit", g_vkQueueSubmit) {
 GUEST_VK("vkWaitForFences", g_vkWaitForFences) {
     extern __thread uint64_t g_blocked_ns;
     uint64_t t0 = SDL_GetTicksNS();
+    kernel_asleep();
     VkResult r = vkWaitForFences(g_vk.dev, A(uint32_t, 1), A(const VkFence *, 2), A(VkBool32, 3), c->x[4]);
     g_blocked_ns += SDL_GetTicksNS() - t0;
     if (g_timeline) timeline_note("wait for fence", (uint64_t)*A(const VkFence *, 2), plat_now_ns() - (SDL_GetTicksNS() - t0));
@@ -189,9 +218,51 @@ static uint32_t cached_type(uint32_t type) {
         vkGetBufferMemoryRequirements(g_vk.dev, b, &mr);
         vkDestroyBuffer(g_vk.dev, b, NULL);
         allowed = mr.memoryTypeBits | 1u << 31;
+        VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
+                                .extent = {64, 64, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+                                .tiling = VK_IMAGE_TILING_LINEAR, .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+        VkImage img;  // (and its pictures to copy from)
+        if (vkCreateImage(g_vk.dev, &ii, NULL, &img) == VK_SUCCESS) {
+            vkGetImageMemoryRequirements(g_vk.dev, img, &mr);
+            vkDestroyImage(g_vk.dev, img, NULL);
+            allowed &= mr.memoryTypeBits | 1u << 31;
+        }
     }
     for (uint32_t i = 0; i < g_vk.mem.memoryTypeCount; i++)
         if ((allowed >> i & 1) && g_vk.mem.memoryTypes[i].propertyFlags == (f | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) return i;
+    return type;
+}
+
+static uint32_t old_types(const GuestImage *g) {  // (LARECOMP_VK_MEMORY=9: color in 1 and 7, depth in 2 and 8)
+    if (!g || g->linear) return 0x683;
+    if (old_memory() != 9) return 1u << old_memory();
+    return g->format >= VK_FORMAT_D16_UNORM && g->format <= VK_FORMAT_D32_SFLOAT_S8_UINT ? 0x104 : 0x082;
+}
+static VkMemoryPropertyFlags type_flags(uint32_t type) {
+    return type < (old_memory() ? 12 : g_vk.mem.memoryTypeCount) ? g_vk.mem.memoryTypes[real_type(type)].propertyFlags : 0;
+}
+// The game takes three large blocks for its textures (and nothing else goes there) from the first kind of memory that's the
+// GPU's own, as is right on the console. Older GPUs have two such kinds, with the textures only in the second (GeForce GTX 650);
+// the game, which looks before it puts one there, drew its magenta stand-in for every texture (issue #9)
+#define TEXTURE_BLOCK (64u << 20)
+static uint32_t texture_type(uint32_t type) {
+    static uint32_t allowed;
+    if (!allowed) {
+        VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = VK_IMAGE_CREATE_ALIAS_BIT, .imageType = VK_IMAGE_TYPE_2D,
+                                .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {512, 512, 1}, .mipLevels = 5, .arrayLayers = 1,
+                                .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
+        VkImage img;
+        VkMemoryRequirements mr;
+        VK_CHECK(vkCreateImage(g_vk.dev, &ii, NULL, &img));
+        vkGetImageMemoryRequirements(g_vk.dev, img, &mr);
+        vkDestroyImage(g_vk.dev, img, NULL);
+        allowed = old_memory() ? old_types(&(GuestImage){.format = ii.format}) : mr.memoryTypeBits;
+    }
+    if (allowed >> type & 1 || !(type_flags(type) & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return type;
+    for (uint32_t i = 0; i < 32; i++)
+        if (allowed >> i & 1 && type_flags(i) & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) return i;
     return type;
 }
 
@@ -203,9 +274,19 @@ GUEST_VK("vkAllocateMemory", g_vkAllocateMemory) {
         for (const VkBaseInStructure *s = ai->pNext; s; s = s->pNext) LOG("[gvk]   structure %d\n", s->sType);
     }
     VkMemoryAllocateInfo mi = *ai;
-    mi.memoryTypeIndex = cached_type(mi.memoryTypeIndex);
+    const uint32_t type = mi.allocationSize >= TEXTURE_BLOCK ? texture_type(mi.memoryTypeIndex) : mi.memoryTypeIndex;
+    if (type != mi.memoryTypeIndex)
+        LOG("[gvk] textures' memory (%llu MB): of type %u, as this GPU doesn't take them in the game's choice, %u\n",
+            (unsigned long long)(mi.allocationSize >> 20), type, mi.memoryTypeIndex);
+    mi.memoryTypeIndex = cached_type(real_type(type));
     VkResult r = vkAllocateMemory(g_vk.dev, &mi, NULL, A(VkDeviceMemory *, 3));
-    if (r == VK_SUCCESS) mem_bytes += ai->allocationSize, mem_count++;
+    if (r == VK_SUCCESS) {
+        GuestMem *m = calloc(1, sizeof *m);
+        if (!m) FATAL("out of memory\n");
+        m->type = old_memory() ? type : mi.memoryTypeIndex, m->size = ai->allocationSize;
+        vk_guest_put((uint64_t)*A(VkDeviceMemory *, 3), m);
+        mem_bytes += ai->allocationSize, mem_count++;
+    }
     else LOG("[gvk] no memory: %llu MB of type %u (error %d), %llu MB in %u blocks so far\n", (unsigned long long)(ai->allocationSize >> 20),
              ai->memoryTypeIndex, r, (unsigned long long)(mem_bytes >> 20), mem_count);
     c->x[0] = (uint32_t)r;
@@ -220,10 +301,9 @@ GUEST_VK("vkMapMemory", g_vkMapMemory) {
     VkResult r = vkMapMemory(g_vk.dev, A(VkDeviceMemory, 1), c->x[2], c->x[3], A(uint32_t, 4), A(void **, 5));
     if (r == VK_SUCCESS) {
         GuestMem *m = vk_guest_get((uint64_t)A(VkDeviceMemory, 1));
-        if (!m) vk_guest_put((uint64_t)A(VkDeviceMemory, 1), m = calloc(1, sizeof *m));
-        m->ptr = *A(uint8_t **, 5), m->at = c->x[2];
+        if (m) m->ptr = *A(uint8_t **, 5), m->at = c->x[2];
     }
-    c->x[0] = (uint32_t)r;
+    c->x[0] = said_no("vkMapMemory", r);
 }
 GUEST_VK("vkUnmapMemory", g_vkUnmapMemory) {
     GuestMem *m = vk_guest_get((uint64_t)A(VkDeviceMemory, 1));
@@ -251,7 +331,11 @@ GUEST_VK("vkDestroyBuffer", g_vkDestroyBuffer) {
     if (A(VkBuffer, 1)) free(vk_guest_take((uint64_t)A(VkBuffer, 1)));
     vkDestroyBuffer(g_vk.dev, A(VkBuffer, 1), NULL);
 }
-PASS(vkGetBufferMemoryRequirements, -1)
+GUEST_VK("vkGetBufferMemoryRequirements", g_vkGetBufferMemoryRequirements) {
+    VkMemoryRequirements *mr = A(VkMemoryRequirements *, 2);
+    vkGetBufferMemoryRequirements(g_vk.dev, A(VkBuffer, 1), mr);
+    if (old_memory()) mr->memoryTypeBits = 0x681;
+}
 GUEST_VK("vkBindBufferMemory", g_vkBindBufferMemory) {
     VkResult r = vkBindBufferMemory(g_vk.dev, A(VkBuffer, 1), A(VkDeviceMemory, 2), c->x[3]);
     GuestBuf *b = vk_guest_get((uint64_t)A(VkBuffer, 1));
@@ -308,24 +392,58 @@ GUEST_VK("vkCreateImage", g_vkCreateImage) {
         vk_guest_put((uint64_t)img, g);
         if (ci->initialLayout == VK_IMAGE_LAYOUT_UNDEFINED) vk_guest_image_made(img, ci->format);
     }
-    c->x[0] = (uint32_t)r;
+    c->x[0] = said_no("vkCreateImage", r);
 }
 GUEST_VK("vkDestroyImage", g_vkDestroyImage) {
     vk_guest_image_gone(A(VkImage, 1));
     GuestImage *g = A(VkImage, 1) ? vk_guest_take((uint64_t)A(VkImage, 1)) : NULL;
+    const VkDeviceMemory own_mem = g ? g->own_mem : VK_NULL_HANDLE;
     const bool staging = g && g->linear && !(g->usage & VK_IMAGE_USAGE_SAMPLED_BIT);  // (copied from, never drawn with)
     if (g) vk_scale_image_gone(g), between_image_gone(g), vk_prompts_image_gone(g), vk_texpack_image_gone(g), free(g);
     if (staging) vkDestroyImage(g_vk.dev, A(VkImage, 1), NULL);
-    else between_late(A(VkImage, 1), VK_NULL_HANDLE, VK_NULL_HANDLE);
+    else between_late_image(A(VkImage, 1), own_mem);
 }
-PASS(vkGetImageMemoryRequirements, -1)
-PASS(vkGetImageMemoryRequirements2, -1)
+GUEST_VK("vkGetImageMemoryRequirements", g_vkGetImageMemoryRequirements) {
+    VkMemoryRequirements *mr = A(VkMemoryRequirements *, 2);
+    vkGetImageMemoryRequirements(g_vk.dev, A(VkImage, 1), mr);
+    if (old_memory()) mr->memoryTypeBits = old_types(vk_guest_get((uint64_t)A(VkImage, 1)));
+}
+GUEST_VK("vkGetImageMemoryRequirements2", g_vkGetImageMemoryRequirements2) {
+    const VkImageMemoryRequirementsInfo2 *in = A(const VkImageMemoryRequirementsInfo2 *, 1);
+    VkMemoryRequirements2 *mr = A(VkMemoryRequirements2 *, 2);
+    vkGetImageMemoryRequirements2(g_vk.dev, in, mr);
+    // (what the game asks for its textures with: only whether the block it has for them will do - see texture_type)
+    uint32_t *bits = &mr->memoryRequirements.memoryTypeBits, own = 0;
+    const GuestImage *g = vk_guest_get((uint64_t)in->image);
+    if (old_memory()) *bits = old_types(g);
+    for (uint32_t i = 0; i < 32; i++)
+        if (type_flags(i) & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) own |= 1u << i;
+    if (g && !g->linear && *bits & own) *bits |= own;
+}
 PASS(vkGetImageSubresourceLayout, -1)
 GUEST_VK("vkBindImageMemory", g_vkBindImageMemory) {
     VkImage img = A(VkImage, 1);
-    c->x[0] = (uint32_t)vkBindImageMemory(g_vk.dev, img, A(VkDeviceMemory, 2), c->x[3]);
+    VkDeviceMemory mem = A(VkDeviceMemory, 2);
+    VkDeviceSize at = c->x[3];
     GuestImage *g = vk_guest_get((uint64_t)img);
-    if (g) g->mem = A(VkDeviceMemory, 2), g->at = c->x[3];
+    const GuestMem *m = vk_guest_get((uint64_t)mem);
+    if (g) g->mem = mem, g->at = at;
+    // Where this GPU still doesn't take a picture in the game's block, it gets memory of its own
+    VkMemoryRequirements mr;
+    vkGetImageMemoryRequirements(g_vk.dev, img, &mr);
+    const bool type_ok = !m || (old_memory() ? old_types(g) >> m->type & 1 : mr.memoryTypeBits >> m->type & 1);
+    if (g && !g->linear && m && (!type_ok || at % mr.alignment || at + mr.size > m->size)) {
+        VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size,
+                                   .memoryTypeIndex = vk_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)};
+        if (ai.memoryTypeIndex == UINT32_MAX) ai.memoryTypeIndex = vk_mem_type(mr.memoryTypeBits, 0, 0);
+        const VkResult r = vkAllocateMemory(g_vk.dev, &ai, NULL, &g->own_mem);
+        static _Atomic uint32_t n;
+        if (n++ < 8 || r != VK_SUCCESS || n % 500 == 0)
+            LOG("[gvk] picture %u that can't be in the game's block (format %d, %ux%u; memory type %u, allowed %#x; at %llx, alignment %llx): memory of its own (%d)\n",
+                (uint32_t)n, g->format, g->w, g->h, m->type, mr.memoryTypeBits, (unsigned long long)at, (unsigned long long)mr.alignment, r);
+        if (r == VK_SUCCESS) mem = g->own_mem, at = 0;
+    } else if (!type_ok) said_no("a linear picture's memory type", VK_ERROR_UNKNOWN);
+    c->x[0] = said_no("vkBindImageMemory", vkBindImageMemory(g_vk.dev, img, mem, at));
     vk_guest_image_bound(img);
 }
 GUEST_VK("vkCreateImageView", g_vkCreateImageView) {
@@ -338,7 +456,7 @@ GUEST_VK("vkCreateImageView", g_vkCreateImageView) {
         *v = (GuestView){.img = vk_guest_get((uint64_t)ci.image), .image = ci.image, .format = ci.format, .ci = ci};
         vk_guest_put((uint64_t)*A(VkImageView *, 3), v);
     }
-    c->x[0] = (uint32_t)r;
+    c->x[0] = said_no("vkCreateImageView", r);
 }
 GUEST_VK("vkDestroyImageView", g_vkDestroyImageView) {
     VkImageView v = A(VkImageView, 1);
@@ -346,8 +464,15 @@ GUEST_VK("vkDestroyImageView", g_vkDestroyImageView) {
     if (g) vk_scale_view_gone(g), between_view_gone(g), free(g);
     between_late(VK_NULL_HANDLE, v, VK_NULL_HANDLE);
 }
-PASS(vkCreateSampler, 2)
-PASS(vkDestroySampler, 2)
+GUEST_VK("vkCreateSampler", g_vkCreateSampler) {
+    VkResult r = vkCreateSampler(g_vk.dev, A(const VkSamplerCreateInfo *, 1), NULL, A(VkSampler *, 3));
+    if (r == VK_SUCCESS) tape_sampler(*A(VkSampler *, 3), true);
+    c->x[0] = said_no("vkCreateSampler", r);
+}
+GUEST_VK("vkDestroySampler", g_vkDestroySampler) {
+    tape_sampler(A(VkSampler, 1), false);
+    vkDestroySampler(g_vk.dev, A(VkSampler, 1), NULL);
+}
 
 // ================================================================== shaders, pipelines, descriptors
 static _Atomic uint32_t n_modules, n_pipelines;
@@ -367,7 +492,7 @@ GUEST_VK("vkCreateShaderModule", g_vkCreateShaderModule) {
     uint32_t *fixed = vk_spirv_fix(ci->pCode, ci->codeSize / 4, &n);
     VkShaderModuleCreateInfo mi = *ci;
     if (fixed) mi.pCode = fixed, mi.codeSize = n * 4;
-    c->x[0] = (uint32_t)vkCreateShaderModule(g_vk.dev, &mi, NULL, A(VkShaderModule *, 3));
+    c->x[0] = said_no("vkCreateShaderModule", vkCreateShaderModule(g_vk.dev, &mi, NULL, A(VkShaderModule *, 3)));
     if (ENV("LARECOMP_VK_DUMP_SPIRV")) vk_guest_put((uint64_t)*A(VkShaderModule *, 3), (void *)(uintptr_t)(id + 1));
     free(fixed);
 }
@@ -377,6 +502,7 @@ PASS(vkDestroyShaderModule, 2)
 // the game's own files, made by the console's driver for the console's GPU
 GUEST_VK("vkCreateGraphicsPipelines", g_vkCreateGraphicsPipelines) {
     uint64_t t0 = SDL_GetTicksNS();
+    kernel_asleep();  // (long)
     VkResult r = vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, A(uint32_t, 2), A(const VkGraphicsPipelineCreateInfo *, 3), NULL,
                                            A(VkPipeline *, 5));
     uint64_t took = SDL_GetTicksNS() - t0;
@@ -645,6 +771,7 @@ GUEST_VK("vkGetSwapchainImagesKHR", g_vkGetSwapchainImagesKHR) {
     c->x[0] = (uint32_t)give_list(A(uint32_t *, 2), A(void *, 3), im, gsc.n, sizeof im[0]);
 }
 GUEST_VK("vkAcquireNextImageKHR", g_vkAcquireNextImageKHR) {
+    kernel_asleep();
     VkSemaphore sem = A(VkSemaphore, 3);
     VkFence fence = A(VkFence, 4);
     *A(uint32_t *, 5) = gsc.next;
@@ -907,6 +1034,7 @@ GUEST_VK("vkQueuePresentKHR", g_vkQueuePresentKHR) {
     int idx = pi->swapchainCount ? (int)pi->pImageIndices[0] : 0;
     if (idx < 0 || (uint32_t)idx >= gsc.n) FATAL("present of image %d of %u\n", idx, gsc.n);
     gsc.last = idx;
+    kernel_asleep();  // (until the frame's time)
     if (pi->waitSemaphoreCount) {  // (what's submitted next starts after the frame anyway, by its barrier)
         VkPipelineStageFlags st[8];
         for (uint32_t i = 0; i < pi->waitSemaphoreCount && i < 8; i++) st[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
