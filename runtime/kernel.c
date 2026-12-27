@@ -1,4 +1,7 @@
 // A small Horizon kernel: handles, threads, synchronization, memory, and the SVC dispatcher.
+#ifdef __linux__
+#define _GNU_SOURCE  // (REG_RIP)
+#endif
 #include <errno.h>
 #include <signal.h>
 #include <stdatomic.h>
