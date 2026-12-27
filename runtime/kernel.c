@@ -85,19 +85,22 @@ void kernel_signal(KObject *o) {
 
 // ------------------------------------------------------------------ time
 
-// A thread that waits by reading the time over and over (Galaxy 2's sound thread 14e, for one on another core) gets a
-// moment's sleep each time once that has gone on for half a millisecond. It keeps its core, as on the console, but not
-// one of the PC's processors, which the thread it waits for may need: with 4 of them such a wait took up to 243 ms.
+#define TOP_PRIO 28
+
+// A thread at the top priority that waits by reading the time over and over (Galaxy 2's sound thread 14e, for one on another
+// core) gets a moment's sleep each time once that has gone on for 4 ms (the usual ones end by 3.2). It keeps its core, as on the
+// console, but not one of the PC's processors, which the thread it waits for may need: with 4 of them such a wait took up to
+// 243 ms. Not the others: 125 waits so for a moment many times a frame, and slept Galaxy 1 from 144 pictures a second to 50.
 // LARECOMP_TICK_SPIN=1 (test): never, as before.
 static void tick_spin(uint64_t now) {
     static __thread uint64_t first, last;
     static __thread uint32_t calls;
     static int off = -1;
     if (off < 0) off = getenv("LARECOMP_TICK_SPIN") != NULL;
-    if (off || !t_cur) return;
+    if (off || !t_cur || __atomic_load_n(&t_cur->prio, __ATOMIC_RELAXED) != TOP_PRIO) return;
     if (now - last > 20000 || calls != t_cur->host_calls) first = now, calls = t_cur->host_calls;  // (did something else)
     last = now;
-    if (now - first < 500000) return;
+    if (now - first < 4000000) return;
     plat_sleep_guest(200000);
     last = plat_now_ns();
 }
@@ -138,7 +141,6 @@ __thread uint64_t g_blocked_ns;
 // [:<frame>] (Windows): now and then one of the game's threads stands still for up to that long wherever it is, as on a busy
 // PC, from that frame on;
 // LARECOMP_THREAD_LOG=1
-#define TOP_PRIO 28
 enum { CORE_NONE, CORE_GAME, CORE_HOST };  // KThread.core_state: without its core; has it, in the game's code or in ours
 static KThread *g_threads;  // every thread of this boot (g_klock; only ever added to, at its front)
 typedef struct {
