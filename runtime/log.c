@@ -388,6 +388,13 @@ void log_crash_sync(void) {
     if (n > 0) file_write(line, (size_t)n);
 }
 
+void log_pass_on(const char *line) {
+    static char said[600];
+    if (!g_direct || !strcmp(said, line)) return;  // (a report's last line comes twice, where it took long)
+    snprintf(said, sizeof said, "%s", line);
+    tee_write(line, strlen(line));
+}
+
 void log_finish(const char *how) {
     if (!g_on || g_finished || g_direct) return;
     g_finished = 1;

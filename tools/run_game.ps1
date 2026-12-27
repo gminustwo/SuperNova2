@@ -20,6 +20,8 @@ foreach ($k in @("PATH", "LARECOMP_NO_LAUNCHER") + ($Vars | ForEach-Object { ($_
 }
 $env:PATH = "C:\msys64\ucrt64\bin;" + $env:PATH
 $env:LARECOMP_NO_LAUNCHER = "1"
+# (NOVA_AFFINITY=<mask>: only those logical processors, as on a smaller PC: 0xFF the first eight; the game inherits it)
+if ($env:NOVA_AFFINITY) { (Get-Process -Id $PID).ProcessorAffinity = [IntPtr][Convert]::ToInt64($env:NOVA_AFFINITY, 16) }
 foreach ($v in $Vars) { $k, $val = $v -split '=', 2; Set-Item -Path "env:$k" -Value $val }
 if (-not [System.IO.Path]::IsPathRooted($Log) -and $Log -notmatch '[\/]') { $Log = Join-Path $root "build\$Log.log" }
 Start-Process -FilePath $exe -ArgumentList "--play" `

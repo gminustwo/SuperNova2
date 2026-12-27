@@ -265,7 +265,11 @@ static const char *host_sym(uint64_t pc, uint64_t *offset) {
 static char crash_why[400];  // (rt_fault_report's; a FATAL's is the log's last "FATAL: " line)
 static void crash_why_line(void) {
     const char *why = crash_why[0] ? crash_why : log_last_fatal();
-    if (*why) fprintf(stderr, "[crash] " PROJECT_NAME " stopped because of: %s\n", why);
+    if (!*why) return;
+    char line[sizeof crash_why + 80];
+    snprintf(line, sizeof line, "[crash] " PROJECT_NAME " stopped because of: %s\n", why);
+    fputs(line, stderr);
+    log_pass_on(line);
 }
 
 // host_sym, our own program's code too: PROJECT_EXE + offset (the program on Windows), as in the backtrace

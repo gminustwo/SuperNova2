@@ -115,8 +115,11 @@ __thread uint64_t g_blocked_ns;
 // that waits gives way at its next system call or indirect call (kernel_give_way), and where none comes soon it's stopped
 // where it is (core_park: the game waits for some things in a loop that only looks at memory). One that sleeps lets go of the
 // core, and so does one that's in the runtime's code for long (a shader being built), once another wants it.
-// (test) LARECOMP_ONE_CORE=0: all at once, as before; LARECOMP_CORE_PAUSE=<microseconds>: a pause in each stretch at the top
-// priority, counting how often another thread of the core is in the game's code meanwhile; LARECOMP_THREAD_LOG=1
+// (test) LARECOMP_ONE_CORE=0: all at once, as before; 2: core 1 too (one_core); LARECOMP_CORE_PAUSE=<microseconds>: a pause in each stretch at the top
+// priority, counting how often another thread of the core is in the game's code meanwhile; LARECOMP_CORE_JITTER=<microseconds>
+// [:<frame>] (Windows): now and then one of the game's threads stands still for up to that long wherever it is, as on a busy
+// PC, from that frame on;
+// LARECOMP_THREAD_LOG=1
 #define TOP_PRIO 28
 enum { CORE_NONE, CORE_GAME, CORE_HOST };  // KThread.core_state: without its core; has it, in the game's code or in ours
 static KThread *g_threads;  // every thread of this boot (g_klock; only ever added to, at its front)
@@ -136,10 +139,12 @@ static int urgency(const KThread *t) {
     return lent < own ? lent : own;
 }
 
-static bool one_core(void) {
+// Core 1 only has the two graphics threads, which never keep each other out of anything so (none of 500,000 stretches at the
+// top priority was there, 2026-12-27); they go on side by side, or a busy PC can't keep up at 60 and more frames
+static bool one_core(int core) {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("LARECOMP_ONE_CORE"); on = !e || atoi(e) != 0; }
-    return on;
+    if (on < 0) { const char *e = getenv("LARECOMP_ONE_CORE"); on = e ? atoi(e) : 1; }
+    return on > 1 || (on && core != 1);
 }
 static bool thread_log(void) {
     static int on = -1;
@@ -273,11 +278,45 @@ static void core_lent(const KThread *o, uint64_t ns) {
     pthread_mutex_unlock(&lock);
 }
 
+// (LARECOMP_THREAD_LOG) What a thread did with its core: the time in each call of ours it kept it for, the waits to get it
+// back after one, and those for the core
+typedef struct { const char *what; uint32_t n; uint64_t ns; } CoreUse;
+static struct { const KThread *t; CoreUse use[48]; } g_use[48];
+static void core_use(const KThread *t, const char *what, uint64_t ns) {
+    for (int i = 0; i < 48; i++) {
+        if (!g_use[i].t) g_use[i].t = t;  // (tests only: two at once may lose a line)
+        if (g_use[i].t != t) continue;
+        for (int k = 0; k < 48; k++) {
+            CoreUse *u = &g_use[i].use[k];
+            if (!u->what) u->what = what;
+            if (u->what == what) { u->n++, u->ns += ns; return; }
+        }
+        return;
+    }
+}
+static void core_uses(void) {
+    for (int i = 0; i < 48 && g_use[i].t; i++) {
+        char line[600];
+        size_t o = 0;
+        for (int pick = 0; pick < 7; pick++) {
+            CoreUse *best = NULL;
+            for (int k = 0; k < 48 && g_use[i].use[k].what; k++)
+                if (!best || g_use[i].use[k].ns > best->ns) best = &g_use[i].use[k];
+            if (!best || best->ns < 20000000) break;
+            o += (size_t)snprintf(line + o, sizeof line - o, " %s %u x %.1f us = %.0f ms;", best->what, best->n, (double)best->ns / best->n / 1e3, (double)best->ns / 1e6);
+            best->ns = 0;
+            if (o > sizeof line - 120) break;
+        }
+        if (o) LOG("[core] use %d:%x (%d)%s\n", g_use[i].t->core, g_use[i].t->handle, g_use[i].t->prio, line);
+        memset(g_use[i].use, 0, sizeof g_use[i].use);
+    }
+}
+
 // ---- the current thread's ways to and from its core
 static const char *thread_name(const KThread *t);
 static void core_take(KThread *t, bool first) {  // to the game's code
     if (atomic_load(&t->core_state) == CORE_GAME) return;  // (it has been given it)
-    if (!one_core()) { atomic_store(&t->core_state, CORE_GAME); return; }
+    if (!one_core(t->core)) { atomic_store(&t->core_state, CORE_GAME); return; }
     Core *k = core_of(t);
     const uint64_t t0 = plat_now_ns();
     uint64_t now = t0;
@@ -326,10 +365,11 @@ static void core_take(KThread *t, bool first) {  // to the game's code
     pthread_mutex_unlock(&k->lock);
     now = plat_now_ns();
     g_blocked_ns += now - t0;
+    if (thread_log()) core_use(t, first ? "(gave way)" : "(waited for the core)", now - t0);
     if (thread_log() && now - t0 > 15000000) LOG("[slow] thread %x %.40s (prio %d) waited %.0f ms for core %d\n", t->handle, thread_name(t), t->prio, (double)(now - t0) / 1e6, t->core);
 }
 static void core_put(KThread *t) {  // it sleeps, or ends
-    if (atomic_exchange(&t->core_state, CORE_NONE) == CORE_NONE || !one_core()) return;
+    if (atomic_exchange(&t->core_state, CORE_NONE) == CORE_NONE || !one_core(t->core)) return;
     Core *k = core_of(t);
     pthread_mutex_lock(&k->lock);
     core_free(k, t);
@@ -337,7 +377,7 @@ static void core_put(KThread *t) {  // it sleeps, or ends
 }
 static void core_hand(KThread *t) {  // t goes on now: at once, if it's more urgent than the one that lets it (which waits in rt_svc)
     KThread *me = t_cur;
-    if (!me || !one_core() || t->core != me->core || urgency(t) >= urgency(me)) return;
+    if (!me || !one_core(me->core) || t->core != me->core || urgency(t) >= urgency(me)) return;
     Core *k = core_of(me);
     pthread_mutex_lock(&k->lock);
     if (k->has == me && atomic_load(&t->core_state) == CORE_NONE && atomic_exchange(&me->core_state, CORE_NONE) != CORE_NONE) {
@@ -367,6 +407,12 @@ bool kernel_host(bool in) {
     KThread *t = t_cur;
     if (!t) return false;
     int was = in ? CORE_GAME : CORE_HOST;
+    static __thread uint64_t t_in;
+    if (thread_log()) {
+        const uint64_t now = plat_now_ns();
+        if (in) t_in = now;
+        else if (atomic_load(&t->core_state) == CORE_HOST) core_use(t, t->host_call ? t->host_call : "a system call", now - t_in);
+    }
     if (in) {
         t->host_calls++, t->host_call = NULL;
         return !atomic_compare_exchange_strong(&t->core_state, &was, CORE_HOST);
@@ -392,6 +438,8 @@ void kernel_asleep(void) { if (t_cur) core_put(t_cur); }
 // Who had the cores since the last call: "core 0: 101 MainThread 12.0, ..." in ms (a slow frame's line in the log); out
 // NULL: only counted anew
 void kernel_core_loads(char *out, size_t n) {
+    static uint32_t frames;
+    if (thread_log() && ++frames % 1200 == 0) core_uses();
     size_t o = 0;
     if (out) out[0] = 0;
     for (int c = 0; c < 4; c++) {
@@ -412,9 +460,43 @@ void kernel_core_loads(char *out, size_t n) {
     }
 }
 
+#ifdef _WIN32
+static void *core_jitter(void *arg) {
+    const uint32_t most = (uint32_t)(uintptr_t)arg;
+    uint64_t stops = 0, raised = 0;
+    extern uint64_t renderer_present_count(void);
+    const char *from = strchr(getenv("LARECOMP_CORE_JITTER"), ':');
+    while (from && renderer_present_count() < strtoull(from + 1, NULL, 10)) plat_sleep_until_ns(plat_now_ns() + 5000000);
+    for (;;) {
+        KThread *in[64];
+        uint32_t n = 0;
+        for (KThread *t = g_threads; t && n < 64; t = t->anext)
+            if (t->started && !t->finished && t->host && atomic_load(&t->core_state) == CORE_GAME) in[n++] = t;
+        KThread *t = n ? in[arc4random() % n] : NULL;
+        if (t && SuspendThread((HANDLE)t->host) != (DWORD)-1) {
+            stops++, raised += t->raised;
+            plat_sleep_until_ns(plat_now_ns() + arc4random() % most * 1000ull);
+            ResumeThread((HANDLE)t->host);
+            if (stops % 1000 == 0) LOG("[core] a thread stood still %llu times, %llu of them at the top priority\n", (unsigned long long)stops, (unsigned long long)raised);
+        }
+        plat_sleep_until_ns(plat_now_ns() + arc4random() % 400000);
+    }
+    return NULL;
+}
+#endif
 static void core_test(const KThread *t) {
     static int64_t pause = -1;
     if (pause < 0) { const char *e = getenv("LARECOMP_CORE_PAUSE"); pause = e ? atoll(e) * 1000 : 0; }
+    if (thread_log()) {  // two at once in what each keeps others out of: the bug itself
+        static _Atomic uint64_t n, both, on[4];
+        n++, on[t->core]++;
+        for (KThread *o = g_threads; o; o = o->anext)
+            if (o != t && o->core == t->core && o->raised && atomic_load(&o->core_state) == CORE_GAME && ++both <= 2000 && (both <= 5 || both % 100 == 0))
+                LOG("[core] %x %.40s is at the top priority and so is %x %.40s: %llu times in %llu\n", t->handle, thread_name(t), o->handle, thread_name(o),
+                    (unsigned long long)both, (unsigned long long)n);
+        if (n % 100000 == 0) LOG("[core] %llu stretches at the top priority (%llu, %llu, %llu, %llu on each core), %llu with another\n", (unsigned long long)n,
+                                 (unsigned long long)on[0], (unsigned long long)on[1], (unsigned long long)on[2], (unsigned long long)on[3], (unsigned long long)both);
+    }
     if (!pause) return;
     bool shared = false;
     for (uint64_t end = plat_now_ns() + (uint64_t)pause; plat_now_ns() < end;)
@@ -429,7 +511,7 @@ static void set_prio(KThread *t, int prio) {
         LOG("[kernel] thread %x: prio %d -> %d (by %x)\n", t->handle, was, prio, t_cur ? t_cur->handle : 0);
     if (t == t_cur) t->raised = prio == TOP_PRIO && (t->raised || was > TOP_PRIO);
     __atomic_store_n(&t->prio, prio, __ATOMIC_SEQ_CST);
-    if (one_core() && (t != t_cur || prio > was) && atomic_load(&core_of(t)->waiting)) {  // (its own core's: given way to in rt_svc)
+    if (one_core(t->core) && (t != t_cur || prio > was) && atomic_load(&core_of(t)->waiting)) {  // (its own core's: given way to in rt_svc)
         Core *k = core_of(t);
         pthread_mutex_lock(&k->lock);
         core_ask(k);
@@ -625,6 +707,8 @@ static void *thread_main(void *arg) {
     sigaction(PARK_SIGNAL, &sa, NULL);
 #endif
     rt_set_fpcr(0);
+    // (4 logical processors, file select's busiest 2 s, 2026-12-27: 51 fps with it, 21 without, 27 with LARECOMP_ONE_CORE=0)
+    if (one_core(t->core) && !getenv("LARECOMP_THREAD_PRIO")) plat_thread_game();  // (test: LARECOMP_THREAD_PRIO=0: not)
     rt_crash_test();
     core_take(t, false);
     if (!setjmp(t->unwind)) guest_call(&t->cpu, t->entry);
@@ -772,7 +856,7 @@ static void lend(KThread *o) {
         for (KThread *w = g_waitlist; w; w = w->wnext)
             if (w->wait_kind == WAIT_MUTEX && urgency(w) < best && mutex_owner(w->wait_addr) == o) best = urgency(w);
         if (atomic_exchange(&o->lent, best) == best) return;
-        if (one_core() && atomic_load(&core_of(o)->waiting)) {
+        if (one_core(o->core) && atomic_load(&core_of(o)->waiting)) {
             Core *k = core_of(o);
             pthread_mutex_lock(&k->lock);
             core_ask(k);
@@ -1149,7 +1233,7 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
     case 0x0A: longjmp(t_cur->unwind, 1);  // ExitThread: back to thread_main, which signals the thread object
     case 0x0B: {  // SleepThread
         const int64_t ns = (int64_t)x[0];
-        if (ns <= 0) { if (!t_cur || !one_core() || !core_let(t_cur, true)) sched_yield(); break; }  // (to others as urgent too)
+        if (ns <= 0) { if (!t_cur || !one_core(t_cur->core) || !core_let(t_cur, true)) sched_yield(); break; }  // (to others as urgent too)
         const uint64_t t0 = plat_now_ns();
         kernel_asleep();
         plat_sleep_guest((uint64_t)ns);
@@ -1484,6 +1568,13 @@ void kernel_init(void) {
         region_add(m->base + m->ro_off, m->data_off - m->ro_off, 3, 1);
         region_add(m->base + m->data_off, m->size - m->data_off, 4, 3);
     }
+#ifdef _WIN32
+    static bool jitter;
+    if (!jitter && getenv("LARECOMP_CORE_JITTER") && atoi(getenv("LARECOMP_CORE_JITTER")) > 0) {
+        pthread_t th;
+        jitter = !pthread_create(&th, NULL, core_jitter, (void *)(uintptr_t)atoi(getenv("LARECOMP_CORE_JITTER")));
+    }
+#endif
     static double hang_every;
     static bool hang_started;
     if (!hang_started && getenv("LARECOMP_HANG_DUMP") && (hang_every = atof(getenv("LARECOMP_HANG_DUMP"))) > 0) {
