@@ -1,4 +1,7 @@
 // A small Horizon kernel: handles, threads, synchronization, memory, and the SVC dispatcher.
+#include <errno.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -9,6 +12,10 @@
 #include "kernel.h"
 #ifdef _WIN32
 #include "platform/windows_threads.h"
+#elif defined(__APPLE__)
+#include <sys/ucontext.h>
+#else
+#include <ucontext.h>
 #endif
 
 // ------------------------------------------------------------------ results
@@ -99,9 +106,353 @@ static pthread_cond_t g_nothread_cond = PTHREAD_COND_INITIALIZER;
 // Time this thread spent blocked in the kernel (waits, sleeps): idle, not work (the log's [perf] lines).
 __thread uint64_t g_blocked_ns;
 
+// ------------------------------------------------------------------ the console's cores
+// The game puts nearly all of its threads on one core of the Switch, where only the most urgent one runs, and counts on it:
+// it keeps others out of something (the Wii's OSDisableInterrupts and OSDisableScheduler) by taking the top priority while
+// at it, with no lock, and what loads a galaxy is more urgent than the main thread, which stands still meanwhile. With all
+// of them running at once, one changed what another was in the middle of: crashes now and then, most where a galaxy loads.
+// So a core has one thread in the game's code at a time, the most urgent that's ready. One that's less urgent than another
+// that waits gives way at its next system call or indirect call (kernel_give_way), and where none comes soon it's stopped
+// where it is (core_park: the game waits for some things in a loop that only looks at memory). One that sleeps lets go of the
+// core, and so does one that's in the runtime's code for long (a shader being built), once another wants it.
+// (test) LARECOMP_ONE_CORE=0: all at once, as before; LARECOMP_CORE_PAUSE=<microseconds>: a pause in each stretch at the top
+// priority, counting how often another thread of the core is in the game's code meanwhile; LARECOMP_THREAD_LOG=1
+#define TOP_PRIO 28
+enum { CORE_NONE, CORE_GAME, CORE_HOST };  // KThread.core_state: without its core; has it, in the game's code or in ours
+static KThread *g_threads;  // every thread of this boot (g_klock; only ever added to, at its front)
+typedef struct {
+    pthread_mutex_t lock;  // (taken last: with g_klock held or not)
+    KThread *has;          // who has it
+    KThread *wait;         // who wants it, in the order they came
+    atomic_int waiting;    // how many
+} Core;
+static Core g_cores[4] = {{PTHREAD_MUTEX_INITIALIZER}, {PTHREAD_MUTEX_INITIALIZER}, {PTHREAD_MUTEX_INITIALIZER}, {PTHREAD_MUTEX_INITIALIZER}};
+static Core *core_of(const KThread *t) { return &g_cores[t->core]; }
+// As Horizon does, one that has a mutex is as urgent as the most urgent thread that waits for it (lend; lower is more
+// urgent): without it, the texture decoder kept the core from the less urgent file thread the picture waited for
+#define NOT_LENT 64
+static int urgency(const KThread *t) {
+    const int lent = atomic_load(&t->lent), own = __atomic_load_n(&t->prio, __ATOMIC_SEQ_CST);
+    return lent < own ? lent : own;
+}
+
+static bool one_core(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("LARECOMP_ONE_CORE"); on = !e || atoi(e) != 0; }
+    return on;
+}
+static bool thread_log(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("LARECOMP_THREAD_LOG") != NULL;
+    return on;
+}
+
+// Sleeping until the core comes, or for ns to look again (Windows' timed waits on a condition can take 15 ms more)
+#ifdef _WIN32
+static void core_wait_init(KThread *t) { t->core_event = CreateEventW(NULL, FALSE, FALSE, NULL); }
+static void core_wake(KThread *t) { SetEvent(t->core_event); }
+static void core_doze(KThread *t, uint64_t ns) {  // (with the core's lock let go meanwhile)
+    static __thread HANDLE timer;
+    if (!timer) timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!timer) timer = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS);
+    pthread_mutex_unlock(&core_of(t)->lock);
+    LARGE_INTEGER due = {.QuadPart = -(LONGLONG)(ns / 100)};
+    SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE);
+    WaitForMultipleObjects(2, (HANDLE[]){t->core_event, timer}, FALSE, 100);
+    pthread_mutex_lock(&core_of(t)->lock);
+}
+#else
+static void core_wait_init(KThread *t) { pthread_cond_init(&t->core_cond, NULL); }
+static void core_wake(KThread *t) { pthread_cond_signal(&t->core_cond); }
+static void core_doze(KThread *t, uint64_t ns) {
+    struct timespec ts;
+    deadline(&ts, (int64_t)ns);
+    pthread_cond_timedwait(&t->core_cond, &core_of(t)->lock, &ts);
+}
+#endif
+
+// ---- with the core's lock held
+static KThread *core_next(const Core *k) {  // the most urgent who wants it, first come first
+    KThread *best = NULL;
+    for (KThread *w = k->wait; w; w = w->cnext)
+        if (!best || urgency(w) < urgency(best)) best = w;
+    return best;
+}
+static void core_list(Core *k, KThread *t, bool first) {  // first: ahead of others as urgent (it was made to give way)
+    KThread **p = &k->wait;
+    while (!first && *p) p = &(*p)->cnext;
+    t->cnext = *p, *p = t;
+    k->waiting++;
+}
+static void core_unlist(Core *k, KThread *t) {
+    for (KThread **p = &k->wait; *p; p = &(*p)->cnext)
+        if (*p == t) { *p = t->cnext, k->waiting--; return; }
+}
+static void core_give(Core *k, KThread *t) {
+    core_unlist(k, t);
+    k->has = t;
+    t->core_since = plat_now_ns();
+    atomic_store(&t->give_way, 0);
+    atomic_store(&t->core_state, CORE_GAME);
+#ifdef _WIN32
+    if (t->parked) t->parked = false, ResumeThread((HANDLE)t->host);
+    else
+#endif
+    core_wake(t);
+    KThread *n = core_next(k);
+    if (n && !n->parked) core_wake(n);  // (the first in line now: it's the one that looks again)
+}
+static void core_free(Core *k, KThread *t) {  // (its state is CORE_NONE already)
+    if (k->has != t) return;
+    t->core_ns += plat_now_ns() - t->core_since;
+    k->has = NULL;
+    KThread *n = core_next(k);
+    if (n) core_give(k, n);
+}
+static void core_ask(Core *k) {  // whoever has it is asked to give way to a more urgent one
+    KThread *n = core_next(k);
+    if (n && !k->has) core_give(k, n);
+    else if (n && urgency(n) < urgency(k->has)) atomic_store(&k->has->give_way, 1);
+}
+
+// o, whom a more urgent thread waits for, stopped in the middle of the game's code: only there, where it holds none of our
+// locks, and not in what one of our functions called or in the SDK's spin locks (preemption is off: its TLS + 0x100)
+bool rt_in_game_code(uint64_t pc);  // (dispatch.c)
+static bool core_no_preempt(const KThread *t) { return *(const volatile uint16_t *)(uintptr_t)(t->tlr + 0x100) != 0; }
+static bool core_can_park(const KThread *o, uint64_t pc) {
+    return atomic_load(&o->core_state) == CORE_GAME && !o->nested && rt_in_game_code(pc) && !core_no_preempt(o);
+}
+#ifdef _WIN32
+static void core_park(Core *k, KThread *o, const KThread *by) {
+    if (!o->host || atomic_load(&o->core_state) != CORE_GAME || SuspendThread((HANDLE)o->host) == (DWORD)-1) return;
+    CONTEXT cx;
+    cx.ContextFlags = CONTEXT_CONTROL;
+    if (GetThreadContext((HANDLE)o->host, &cx) && core_can_park(o, cx.Rip) && urgency(by) < urgency(o)) {  // (asked for, it has stopped)
+        atomic_store(&o->core_state, CORE_NONE);
+        o->parked = true;
+        core_list(k, o, true);  // (core_give lets it go on)
+        core_free(k, o);
+    } else ResumeThread((HANDLE)o->host);
+}
+#else
+#define PARK_SIGNAL SIGURG  // (ignored by default: one that comes too late does nothing)
+static void park_signal(int sig, siginfo_t *si, void *uc_) {
+    (void)sig, (void)si;
+    const ucontext_t *uc = uc_;
+#if defined(__APPLE__) && defined(__aarch64__)
+    const uint64_t pc = uc->uc_mcontext->__ss.__pc;
+#elif defined(__APPLE__)
+    const uint64_t pc = uc->uc_mcontext->__ss.__rip;
+#elif defined(__aarch64__)
+    const uint64_t pc = uc->uc_mcontext.pc;
+#else
+    const uint64_t pc = (uint64_t)uc->uc_mcontext.gregs[REG_RIP];
+#endif
+    const int e = errno;
+    if (t_cur && core_can_park(t_cur, pc)) kernel_give_way();  // (it holds no lock there: as good as a call the game made)
+    errno = e;
+}
+static void core_park(Core *k, KThread *o, const KThread *by) {
+    (void)k, (void)by;
+    if (atomic_load(&o->core_state) == CORE_GAME && o->started && !o->finished) pthread_kill(o->host, PARK_SIGNAL);
+}
+#endif
+
+// (LARECOMP_THREAD_LOG) The calls of ours a core was lent out of: those that sleep should say so (kernel_asleep)
+static void core_lent(const KThread *o, uint64_t ns) {
+    static struct { const char *what; uint32_t n; uint64_t ns; } by[64];
+    static _Atomic uint32_t total;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    if (!thread_log()) return;
+    const char *what = o->host_call ? o->host_call : "a system call";
+    pthread_mutex_lock(&lock);
+    for (int i = 0; i < 64; i++)
+        if (!by[i].what || by[i].what == what) { by[i].what = what, by[i].n++, by[i].ns += ns; break; }
+    if (++total % 500 == 0)
+        for (int i = 0; i < 64 && by[i].what; i++) LOG("[core] lent %u times out of %s\n", by[i].n, by[i].what);
+    pthread_mutex_unlock(&lock);
+}
+
+// ---- the current thread's ways to and from its core
+static const char *thread_name(const KThread *t);
+static void core_take(KThread *t, bool first) {  // to the game's code
+    if (atomic_load(&t->core_state) == CORE_GAME) return;  // (it has been given it)
+    if (!one_core()) { atomic_store(&t->core_state, CORE_GAME); return; }
+    Core *k = core_of(t);
+    const uint64_t t0 = plat_now_ns();
+    uint64_t now = t0;
+    pthread_mutex_lock(&k->lock);
+    if (atomic_load(&t->core_state) != CORE_GAME) core_list(k, t, first), core_ask(k);
+    pthread_mutex_unlock(&k->lock);
+    while (atomic_load(&t->core_state) != CORE_GAME && (now = plat_now_ns()) - t0 < 20000) sched_yield();  // (most waits end by then)
+    if (atomic_load(&t->core_state) == CORE_GAME) { g_blocked_ns += now - t0; return; }
+
+    const KThread *in_ours = NULL;  // who was in a call of ours at the last look, in which one, and since when it's known
+    uint32_t calls = 0;
+    uint64_t since = 0;
+    pthread_mutex_lock(&k->lock);
+    while (atomic_load(&t->core_state) != CORE_GAME) {
+        KThread *o = k->has;
+        if (!o) { core_ask(k); continue; }
+        uint64_t doze = 20000000;
+        if (core_next(k) == t) {  // the first in line looks after whoever has it
+            int ours = CORE_HOST;
+            const bool in_host = atomic_load(&o->core_state) == CORE_HOST;
+            now = plat_now_ns();
+            if (!in_host) in_ours = NULL;
+            else if (in_ours != o || calls != o->host_calls) in_ours = o, calls = o->host_calls, since = now;
+            else if (now - since > (o->raised ? 5000000 : 150000) && atomic_compare_exchange_strong(&o->core_state, &ours, CORE_NONE)) {
+                core_lent(o, now - since);  // (long in the same call of ours)
+                core_free(k, o);
+                continue;
+            }
+            if (urgency(t) < urgency(o)) {
+                core_ask(k);
+                core_park(k, o, t);
+                if (atomic_load(&t->core_state) == CORE_GAME) break;
+            }
+            doze = in_host || urgency(t) < urgency(o) ? 200000 : 1000000;
+        } else in_ours = NULL;
+        core_doze(t, doze);
+        if (plat_now_ns() - t0 > 3000000000ull && atomic_load(&t->core_state) != CORE_GAME) {  // (better than standing still)
+            static int said;
+            o = k->has;
+            if (said++ < 10) LOG("[kernel] thread %x %.40s (prio %d) waited 3 s for core %d, which %x %.40s (prio %d) has: it goes on without\n", t->handle,
+                                 thread_name(t), t->prio, t->core, o ? o->handle : 0, o ? thread_name(o) : "", o ? o->prio : 0);
+            core_unlist(k, t);
+            atomic_store(&t->core_state, CORE_GAME);
+        }
+    }
+    pthread_mutex_unlock(&k->lock);
+    now = plat_now_ns();
+    g_blocked_ns += now - t0;
+    if (thread_log() && now - t0 > 15000000) LOG("[slow] thread %x %.40s (prio %d) waited %.0f ms for core %d\n", t->handle, thread_name(t), t->prio, (double)(now - t0) / 1e6, t->core);
+}
+static void core_put(KThread *t) {  // it sleeps, or ends
+    if (atomic_exchange(&t->core_state, CORE_NONE) == CORE_NONE || !one_core()) return;
+    Core *k = core_of(t);
+    pthread_mutex_lock(&k->lock);
+    core_free(k, t);
+    pthread_mutex_unlock(&k->lock);
+}
+static void core_hand(KThread *t) {  // t goes on now: at once, if it's more urgent than the one that lets it (which waits in rt_svc)
+    KThread *me = t_cur;
+    if (!me || !one_core() || t->core != me->core || urgency(t) >= urgency(me)) return;
+    Core *k = core_of(me);
+    pthread_mutex_lock(&k->lock);
+    if (k->has == me && atomic_load(&t->core_state) == CORE_NONE && atomic_exchange(&me->core_state, CORE_NONE) != CORE_NONE) {
+        me->core_ns += plat_now_ns() - me->core_since;
+        core_give(k, t);
+    }
+    pthread_mutex_unlock(&k->lock);
+}
+static bool core_let(KThread *t, bool as_urgent) {  // to a more urgent one (or one as urgent) that waits; false: there's none
+    Core *k = core_of(t);
+    pthread_mutex_lock(&k->lock);
+    const KThread *n = k->has == t ? core_next(k) : NULL;
+    const bool go = n && (urgency(n) < urgency(t) || (as_urgent && urgency(n) == urgency(t)));
+    atomic_store(&t->give_way, 0);
+    if (go) atomic_store(&t->core_state, CORE_NONE), core_free(k, t);
+    pthread_mutex_unlock(&k->lock);
+    return go;
+}
+void kernel_give_way(void) {
+    KThread *t = t_cur;
+    int game = CORE_GAME;
+    if (!t || core_no_preempt(t) || !atomic_compare_exchange_strong(&t->core_state, &game, CORE_HOST)) return;
+    if (core_let(t, false)) core_take(t, true);
+    else kernel_host(false);
+}
+bool kernel_host(bool in) {
+    KThread *t = t_cur;
+    if (!t) return false;
+    int was = in ? CORE_GAME : CORE_HOST;
+    if (in) {
+        t->host_calls++, t->host_call = NULL;
+        return !atomic_compare_exchange_strong(&t->core_state, &was, CORE_HOST);
+    }
+    if (!atomic_compare_exchange_strong(&t->core_state, &was, CORE_GAME)) {
+        if (was == CORE_GAME) return false;
+        core_take(t, false);
+    }
+    if (atomic_load_explicit(&t->give_way, memory_order_relaxed)) kernel_give_way();
+    return true;
+}
+// guest_call: the game's code from one of our functions (true; which may hold a lock of ours: not to be stopped there), or
+// a thread's own start (false)
+bool kernel_nested(bool in) {
+    KThread *t = t_cur;
+    if (!t || (in && atomic_load(&t->core_state) == CORE_GAME)) return false;
+    if (in) t->nested++, kernel_host(false);
+    else kernel_host(true), t->nested--;
+    return true;
+}
+void kernel_asleep(void) { if (t_cur) core_put(t_cur); }
+
+// Who had the cores since the last call: "core 0: 101 MainThread 12.0, ..." in ms (a slow frame's line in the log); out
+// NULL: only counted anew
+void kernel_core_loads(char *out, size_t n) {
+    size_t o = 0;
+    if (out) out[0] = 0;
+    for (int c = 0; c < 4; c++) {
+        bool any = false;
+        pthread_mutex_lock(&g_cores[c].lock);
+        const uint64_t now = plat_now_ns();
+        for (KThread *t = g_threads; t; t = t->anext) {
+            if (t->core != c) continue;
+            if (g_cores[c].has == t) t->core_ns += now - t->core_since, t->core_since = now;
+            if (out && t->core_ns >= 500000 && o < n) {
+                if (!any) o += (size_t)snprintf(out + o, n - o, "%score %d:", o ? "; " : "", c);
+                if (o < n) o += (size_t)snprintf(out + o, n - o, "%s %x %.24s %.1f", any ? "," : "", t->handle, thread_name(t), (double)t->core_ns / 1e6);
+                any = true;
+            }
+            t->core_ns = 0;
+        }
+        pthread_mutex_unlock(&g_cores[c].lock);
+    }
+}
+
+static void core_test(const KThread *t) {
+    static int64_t pause = -1;
+    if (pause < 0) { const char *e = getenv("LARECOMP_CORE_PAUSE"); pause = e ? atoll(e) * 1000 : 0; }
+    if (!pause) return;
+    bool shared = false;
+    for (uint64_t end = plat_now_ns() + (uint64_t)pause; plat_now_ns() < end;)
+        for (KThread *o = g_threads; o; o = o->anext) shared |= o != t && o->core == t->core && atomic_load(&o->core_state) == CORE_GAME;
+    static _Atomic uint64_t taken, with_others;
+    const uint64_t n = ++taken, s = shared ? ++with_others : with_others;
+    if (n % 2000 == 0) LOG("[core] %llu stretches at the top priority, another thread of the core in the game's code during %llu\n", (unsigned long long)n, (unsigned long long)s);
+}
+static void set_prio(KThread *t, int prio) {
+    const int was = t->prio;
+    if (thread_log() && prio != TOP_PRIO && was != TOP_PRIO && prio != was)
+        LOG("[kernel] thread %x: prio %d -> %d (by %x)\n", t->handle, was, prio, t_cur ? t_cur->handle : 0);
+    if (t == t_cur) t->raised = prio == TOP_PRIO && (t->raised || was > TOP_PRIO);
+    __atomic_store_n(&t->prio, prio, __ATOMIC_SEQ_CST);
+    if (one_core() && (t != t_cur || prio > was) && atomic_load(&core_of(t)->waiting)) {  // (its own core's: given way to in rt_svc)
+        Core *k = core_of(t);
+        pthread_mutex_lock(&k->lock);
+        core_ask(k);
+        pthread_mutex_unlock(&k->lock);
+    }
+    if (t == t_cur && prio == TOP_PRIO && was > TOP_PRIO) {
+        const bool ours = kernel_host(false);  // (as if in the game's code)
+        core_test(t);
+        if (ours) kernel_host(true);
+    }
+}
+static void set_core(KThread *t, int core) {
+    if (t->core == core) return;
+    if (t == t_cur) core_put(t);  // (takes the new one in rt_svc)
+    else if (t->started) { LOG("[kernel] thread %x (prio %d) stays on core %d, asked for %d\n", t->handle, t->prio, t->core, core); return; }
+    LOG("[kernel] thread %x (prio %d) goes to core %d\n", t->handle, t->prio, core);
+    t->core = core;
+}
+
 static bool kwait(int64_t timeout_ns, const struct timespec *ts) {
     pthread_cond_t *cv = t_cur ? &t_cur->cond : &g_nothread_cond;
     uint64_t t0 = plat_now_ns();
+    if (t_cur) core_put(t_cur);  // (one again for the game in rt_svc)
     bool r = true;
     if (timeout_ns < 0) pthread_cond_wait(cv, &g_klock);
     else r = pthread_cond_timedwait(cv, &g_klock, ts) == 0;
@@ -264,16 +615,20 @@ static void query_memory(uint64_t addr, uint64_t out) {
 // ------------------------------------------------------------------ threads
 static uint64_t next_thread_id = 0x50;
 
-static KThread *g_threads;  // every thread of this boot (g_klock)
-
 void rt_crash_test(void);  // (dispatch.c)
 static void *thread_main(void *arg) {
     KThread *t = arg;
     t_cur = t;
     crash_handler_install();
+#ifndef _WIN32
+    struct sigaction sa = {.sa_sigaction = park_signal, .sa_flags = SA_SIGINFO | SA_RESTART};
+    sigaction(PARK_SIGNAL, &sa, NULL);
+#endif
     rt_set_fpcr(0);
     rt_crash_test();
+    core_take(t, false);
     if (!setjmp(t->unwind)) guest_call(&t->cpu, t->entry);
+    core_put(t);
     pthread_mutex_lock(&g_klock);
     t->finished = true;
     kernel_signal(&t->obj);
@@ -333,7 +688,9 @@ static KThread *thread_new(uint64_t entry, uint64_t arg, uint64_t stack_top, int
     t->obj.type = KOBJ_THREAD;
     t->entry = entry;
     t->prio = prio;
-    t->core = core < 0 ? 0 : core;
+    t->core = core < 0 ? 0 : core & 3;
+    core_wait_init(t);
+    atomic_store(&t->lent, NOT_LENT);
     t->id = next_thread_id++;
     t->cpu.x[0] = arg;
     t->cpu.sp = stack_top & ~15ull;
@@ -403,26 +760,51 @@ static bool mutex_acquire_or_mark(uint64_t m, uint32_t tag) {
 }
 
 // Pick a thread waiting on mutex `addr` and give it ownership. Caller holds g_klock.
-static void mutex_release(uint64_t addr) {
+KThread *g_waitlist;
+static KThread *mutex_owner(uint64_t addr) {
+    KObject *o = handle_get(__atomic_load_n(u32p(addr), __ATOMIC_SEQ_CST) & ~WAITERS_BIT);
+    return o && o->type == KOBJ_THREAD ? (KThread *)o : NULL;
+}
+// How urgent those who wait for o's mutexes make it (KThread.lent), and it whom it waits for itself. Caller holds g_klock.
+static void lend(KThread *o) {
+    for (int i = 0; o && i < 8; i++) {
+        int best = NOT_LENT;
+        for (KThread *w = g_waitlist; w; w = w->wnext)
+            if (w->wait_kind == WAIT_MUTEX && urgency(w) < best && mutex_owner(w->wait_addr) == o) best = urgency(w);
+        if (atomic_exchange(&o->lent, best) == best) return;
+        if (one_core() && atomic_load(&core_of(o)->waiting)) {
+            Core *k = core_of(o);
+            pthread_mutex_lock(&k->lock);
+            core_ask(k);
+            KThread *n = core_next(k);
+            if (n && !n->parked) core_wake(n);  // (it may be another now)
+            pthread_mutex_unlock(&k->lock);
+        }
+        o = o->wait_kind == WAIT_MUTEX ? mutex_owner(o->wait_addr) : NULL;
+    }
+}
+
+static KThread *mutex_release(uint64_t addr) {
     KThread *next = NULL;
     int count = 0;
     for (KThread *t = g_waitlist; t; t = t->wnext) {
         if (t->wait_kind == WAIT_MUTEX && t->wait_addr == addr) {
-            if (!next || t->prio < next->prio) next = t;
+            if (!next || urgency(t) < urgency(next)) next = t;
             count++;
         }
     }
     if (!next) {
         __atomic_store_n(u32p(addr), 0, __ATOMIC_SEQ_CST);
-        return;
+        return NULL;
     }
     __atomic_store_n(u32p(addr), next->handle | (count > 1 ? WAITERS_BIT : 0), __ATOMIC_SEQ_CST);
     next->wait_kind = WAIT_NONE;
     next->wait_result = R_OK;
     wake(next);
+    lend(next);
+    if (t_cur) lend(t_cur);
+    return next;
 }
-
-KThread *g_waitlist;
 
 static void waitlist_add(KThread *t) { t->wnext = g_waitlist; g_waitlist = t; }
 static void waitlist_remove(KThread *t) {
@@ -439,11 +821,14 @@ static uint32_t block_current(int64_t timeout_ns) {
     struct timespec ts;
     if (timeout_ns >= 0) deadline(&ts, timeout_ns);
     waitlist_add(t);
+    if (t->wait_kind == WAIT_MUTEX) lend(mutex_owner(t->wait_addr));
     while (t->wait_kind != WAIT_NONE) {
         if (!kwait(timeout_ns, &ts)) {
             if (t->wait_kind == WAIT_NONE) break;  // (woken just as the time ran out: the waker's result stands)
+            KThread *o = t->wait_kind == WAIT_MUTEX ? mutex_owner(t->wait_addr) : NULL;
             t->wait_kind = WAIT_NONE;
             t->wait_result = R_TIMEOUT;
+            lend(o);
             break;
         }
     }
@@ -469,7 +854,8 @@ static uint32_t svc_arbitrate_lock(uint32_t owner, uint64_t addr, uint32_t tag) 
 
 static uint32_t svc_arbitrate_unlock(uint64_t addr) {
     pthread_mutex_lock(&g_klock);
-    mutex_release(addr);
+    KThread *next = mutex_release(addr);
+    if (next) core_hand(next);
     pthread_mutex_unlock(&g_klock);
     return R_OK;
 }
@@ -516,6 +902,7 @@ static void svc_signal_process_wide_key(uint64_t key, int32_t count) {
         } else {
             best->wait_kind = WAIT_MUTEX;
             best->wait_addr = m;
+            lend(mutex_owner(m));
         }
     }
     for (KThread *t = g_waitlist; t; t = t->wnext)
@@ -654,7 +1041,9 @@ static int prof_svc = -1;
 
 static void svc_entry(Cpu *c, uint32_t imm, uint64_t pc);
 void rt_svc(Cpu *c, uint32_t imm, uint64_t pc) {
+    kernel_host(true);
     svc_entry(c, imm, pc);
+    kernel_host(false);
 }
 
 static void svc_entry(Cpu *c, uint32_t imm, uint64_t pc) {
@@ -744,7 +1133,7 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
     case 0x08: {  // CreateThread(_, entry, arg, stack_top, prio, core)
         KThread *t = thread_new(x[1], x[2], x[3], (int)x[4], (int)(int32_t)x[5]);
         t->handle = kernel_new_handle(&t->obj);
-        LOG("[kernel] CreateThread entry=%llx stack=%llx prio=%d -> %x\n", x[1], x[3], (int)x[4], t->handle);
+        LOG("[kernel] CreateThread entry=%llx stack=%llx prio=%d core=%d -> %x\n", x[1], x[3], (int)x[4], (int)(int32_t)x[5], t->handle);
         x[0] = R_OK;
         x[1] = t->handle;
         break;
@@ -753,14 +1142,16 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         KObject *o = handle_get((uint32_t)x[0]);
         if (!o || o->type != KOBJ_THREAD) { x[0] = R_INVALID_HANDLE; break; }
         thread_start((KThread *)o);
+        core_hand((KThread *)o);
         x[0] = R_OK;
         break;
     }
     case 0x0A: longjmp(t_cur->unwind, 1);  // ExitThread: back to thread_main, which signals the thread object
     case 0x0B: {  // SleepThread
         const int64_t ns = (int64_t)x[0];
-        if (ns <= 0) { sched_yield(); break; }
+        if (ns <= 0) { if (!t_cur || !one_core() || !core_let(t_cur, true)) sched_yield(); break; }  // (to others as urgent too)
         const uint64_t t0 = plat_now_ns();
+        kernel_asleep();
         plat_sleep_guest((uint64_t)ns);
         g_blocked_ns += plat_now_ns() - t0;
         break;
@@ -773,7 +1164,7 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
     }
     case 0x0D: {  // SetThreadPriority
         KObject *o = handle_get((uint32_t)x[0]);
-        if (o) ((KThread *)o)->prio = (int)x[1];
+        if (o) set_prio((KThread *)o, (int)x[1]);
         x[0] = o ? R_OK : R_INVALID_HANDLE;
         break;
     }
@@ -784,7 +1175,15 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         x[2] = 0xF;
         break;
     }
-    case 0x0F: x[0] = R_OK; break;  // SetThreadCoreMask
+    case 0x0F: {  // SetThreadCoreMask(handle, core, mask)
+        KObject *o = handle_get((uint32_t)x[0]);
+        int core = (int)(int32_t)x[1];
+        if (core == -2) core = 0;  // (the process's own)
+        if (core < 0 && (x[2] & 15)) core = __builtin_ctz((unsigned)x[2] & 15);
+        if (o && core >= 0 && core < 4) set_core((KThread *)o, core);
+        x[0] = R_OK;
+        break;
+    }
     case 0x10: x[0] = t_cur->core; break;  // GetCurrentProcessorNumber
     case 0x11: case 0x12: case 0x17: {  // SignalEvent / ClearEvent / ResetSignal
         pthread_mutex_lock(&g_klock);
@@ -859,8 +1258,9 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         x[1] = h;
         break;
     }
-    case 0x21: x[0] = ipc_handle_request(c, (uint32_t)x[0]); break;  // SendSyncRequest
+    case 0x21: kernel_asleep(); x[0] = ipc_handle_request(c, (uint32_t)x[0]); break;  // SendSyncRequest (the caller sleeps until the answer)
     case 0x22: {  // SendSyncRequestWithUserBuffer(buf, size, handle)
+        kernel_asleep();
         uint64_t saved = c->tpidrro;
         c->tpidrro = x[0];
         x[0] = ipc_handle_request(c, (uint32_t)x[2]);
@@ -973,7 +1373,8 @@ static void dump_threads_(bool running_only) {
         Cpu *c = &t->cpu;
         uint64_t off;
         const char *en = loader_symbol_at(t->entry, &off);
-        LOG("[hang] thread %x prio %d entry %llx (%s) %s%s wait_addr %llx\n", t->handle, t->prio,
+        static const char *const cores[] = {"without it", "has it", "has it, in the runtime"};
+        LOG("[hang] thread %x prio %d core %d (%s) entry %llx (%s) %s%s wait_addr %llx\n", t->handle, t->prio, t->core, cores[atomic_load(&t->core_state) % 3],
             (unsigned long long)t->entry, en ? en : "?", kinds[t->wait_kind & 3], t->in_sync_wait ? " +sync" : "",
             (unsigned long long)t->wait_addr);
         if (t->last_fn) {

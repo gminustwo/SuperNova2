@@ -8,6 +8,7 @@
 #include "gamelib.h"
 #include "project.h"
 #include "hle.h"
+#include "kernel.h"
 #include "log.h"
 
 typedef struct { const uint64_t *addrs; const GuestFn *fns; uint64_t count, lo, hi; const unsigned char *resumable; } FnTable;
@@ -116,6 +117,22 @@ void dispatch_init(void) {  // (after gamelib_load)
     }
 }
 
+// A host address in the game code library (its last function left out)
+bool rt_in_game_code(uint64_t pc) {
+    static uint64_t lo = ~0ull, hi;
+    if (!hi) {
+        uint64_t top = 0;
+        for (int t = 0; t < GAME_NMODULES; t++)
+            for (uint64_t i = 0; i < tables[t].count; i++) {
+                const uint64_t f = (uint64_t)(uintptr_t)tables[t].fns[i];
+                if (f < lo) lo = f;
+                if (f > top) top = f;
+            }
+        hi = top;
+    }
+    return pc >= lo && pc < hi;
+}
+
 GuestFn dispatch_lookup(uint64_t addr) {
     for (int t = 0; t < GAME_NMODULES; t++) {
         FnTable *ft = &tables[t];
@@ -135,12 +152,22 @@ GuestFn dispatch_lookup(uint64_t addr) {
 #define DCACHE 4096
 static __thread struct { uint64_t addr; GuestFn fn; } dcache[DCACHE];
 
+// The runtime's functions: the thread keeps its core over short ones (kernel.c, "the console's cores")
+static __thread const HleSlot *t_hle;
+static void hle_call(Cpu *c) {
+    const HleSlot *h = t_hle;
+    kernel_host(true);
+    if (c->thread) ((KThread *)c->thread)->host_call = h->name;
+    h->fn(c);
+    kernel_host(false);
+}
+
 static GuestFn dispatch_slow(Cpu *c) {
     uint64_t pc = c->pc;
     if (pc >= HLE_BASE && pc < HLE_BASE + HLE_SIZE) {
         int i = (int)((pc - HLE_BASE) / 16);
         if (i < hle_count) {
-            if (hle_slots[i].fn) return hle_slots[i].fn;
+            if (hle_slots[i].fn) { t_hle = &hle_slots[i]; return hle_call; }
             unimpl_pc = pc;
             return hle_unimplemented;
         }
@@ -175,6 +202,8 @@ static GuestFn dispatch_slow(Cpu *c) {
 
 // Always tail-calls, so chains of indirect jumps don't grow the host stack.
 void rt_dispatch(Cpu *c) {
+    const KThread *t = c->thread;
+    if (__builtin_expect(t && atomic_load_explicit(&t->give_way, memory_order_relaxed), 0)) kernel_give_way();
     unsigned h = (unsigned)(c->pc >> 2) & (DCACHE - 1);
     GuestFn f = dcache[h].addr == c->pc ? dcache[h].fn : dispatch_slow(c);
     __attribute__((musttail)) return f(c);
@@ -184,7 +213,9 @@ void guest_call(Cpu *c, uint64_t addr) {
     uint64_t lr = c->x[30];
     c->x[30] = 0;
     c->pc = addr;
+    const bool ours = kernel_nested(true);  // (called from a runtime function: the game's code again for a while)
     rt_dispatch(c);
+    if (ours) kernel_nested(false);
     c->x[30] = lr;
 }
 
