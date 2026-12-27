@@ -9,6 +9,8 @@
 
 #include "../hle.h"
 #include "../settings.h"
+#include "../hle/game.h"
+#include "../jdsp.h"
 #include "../ipc.h"
 
 // ------------------------------------------------------------------ audren: a CPU mixer modeled on
@@ -1151,8 +1153,38 @@ static const char *layout_name(int ch) { return ch == 8 ? "7.1" : ch == 6 ? "5.1
 
 // For the Audio tab: the channels the game's sound goes out on now and the output device's (0: no sound output).
 static int g_out_ch, g_device_ch;
+// Active route is independent from audren. The Nintendo question is about
+// the endpoint, not the number of channels in a queued AudioOut descriptor.
+// Both services follow SDL's default playback device.
+static int endpoint_channels(bool before_open) {
+    const char *muted = getenv("LARECOMP_NO_AUDIO");
+    if (muted && strcmp(muted, "0")) return 0;
+    if (!SDL_WasInit(SDL_INIT_AUDIO) &&
+        (!before_open || !SDL_InitSubSystem(SDL_INIT_AUDIO))) return 0;
+    SDL_AudioSpec actual;
+    if (!SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &actual, NULL)) return 0;
+    return actual.channels;
+}
+
+static int switch_output_channels(void) {
+    // SMG2 opens AudioOut without creating a renderer. Its JAS mode
+    // is selected at boot, before g_out_ch has ever been populated.
+    if (strcmp(game_info()->id, "smg2")) return g_out_ch >= 6 ? 6 : 2;
+    // A booted direct stream has already resolved Automatic. Do not
+    // change Nintendo's routing when a next-boot preference is edited.
+    const int active = jdsp_channels();
+    if (active) return active;
+    return g_settings.speakers != SPEAKERS_STEREO && endpoint_channels(true) >= 6 ? 6 : 2;
+}
+
 int audio_output_channels(int *device_ch) {
     if (device_ch) *device_ch = g_device_ch;
+    if (!strcmp(game_info()->id, "smg2")) {
+        const int dc = endpoint_channels(false), active = jdsp_channels();
+        if (device_ch) *device_ch = dc;
+        if (active) return active;
+        if (dc && !g_out_ch) return dc >= 6 && g_settings.speakers != SPEAKERS_STEREO ? 6 : 2;
+    }
     return g_out_ch;
 }
 
@@ -1707,7 +1739,7 @@ static void audio_device(Service *s, IpcReq *req, IpcResp *resp) {
     case 4: case 11: case 12: resp->copy_handles[resp->ncopy++] = new_event_handle(); break;
     // GetActiveChannelCount: 6 on surround speakers, as a Switch tells a game on a 5.1 TV (MPR asks once at boot and
     // mixes the same 5.1 either way - its sink takes six channels; checked 2026-11-06)
-    case 5: OUT(uint32_t, 0) = g_out_ch >= 6 ? 6 : 2; resp_size(resp, 4); break;
+    case 5: OUT(uint32_t, 0) = switch_output_channels(); resp_size(resp, 4); break;
     case 8: OUT(float, 0) = 1.0f; resp_size(resp, 4); break;
     default: {
         static uint32_t seen;
@@ -1780,6 +1812,7 @@ SERVICE("audren:u", audren_u) {
 typedef struct AudioOut {
     uint32_t rate, channels, state;
     uint64_t tags[64], sizes[64], datas[64];
+    bool movie_pcm[64];  // complete guest mix, tagged when submitted
     SDL_AudioStream *stream;
     FILE *wav;
     uint32_t wav_bytes;
@@ -1841,21 +1874,69 @@ static void *audout_thread(void *arg) {
         int dev_frames = 0;
         if (!SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(a->stream), &dev, &dev_frames) || dev_frames <= 0)
             dev_frames = 1024;
-        target = 2 * dev_frames * 2 * (int)ch;  // bytes of s16 at the source rate (close enough at 48 kHz)
+        target = (jdsp_stock_low() ? 1 : 2) * dev_frames * 2 * (int)ch;  // bytes of s16 at the source rate (close enough at 48 kHz)
     }
     Drain drain = {0};
+    const bool direct_format = ch == 6 && a->rate == 48000;
+    bool movie_route = false;
+    uint64_t guest_origin = 0, device_origin = 0;
     while (!a->quit) {
         pthread_mutex_lock(&a->lock);
         uint64_t size = 0, tag = 0, data = 0;
-        if (a->state == 0 && a->queued) { size = a->sizes[0]; tag = a->tags[0]; data = a->datas[0]; }
+        bool tagged_movie = false;
+        if (a->state == 0 && a->queued) {
+            size = a->sizes[0]; tag = a->tags[0]; data = a->datas[0];
+            tagged_movie = a->movie_pcm[0];
+        }
         pthread_mutex_unlock(&a->lock);
+        // Finish already-submitted movie descriptors even after Stop. A
+        // decoder's lifetime is not the lifetime of its queued PCM.
+        if (movie_route && !tagged_movie && !jdsp_movie_source()) {
+            if (jdsp_active() && a->stream) {
+                bool flushed = SDL_FlushAudioStream(a->stream);
+                if (!flushed || wait_drain(a->stream, 0, (int)a->rate * 2 * (int)ch, &a->quit, &drain, "audout movie")) {
+                    LOG("[jdsp] movie tail drain failed; clearing stale movie data\n");
+                    SDL_ClearAudioStream(a->stream);
+                }
+            }
+            if (!jdsp_movie_source()) {
+                if (jdsp_active()) {
+                    // The SDL movie stream and direct endpoint have separate
+                    // frame origins. Do not count the movie descriptors as
+                    // delivered direct audio or keep their old offset.
+                    guest_origin = a->played;
+                    device_origin = jdsp_delivered();
+                    LOG("[jdsp] movie route ended; shadow rebase guest %llu device %llu\n",
+                        (unsigned long long)guest_origin, (unsigned long long)device_origin);
+                }
+                jdsp_movie_hold(false);
+                movie_route = false;
+            }
+        }
         if (!size) { struct timespec ts = {0, 1000000}; nanosleep(&ts, NULL); continue; }
         uint64_t frames = size / (2 * ch);
         bool timed = !a->stream;
-        if (a->stream) {
+        JdspRoute route = direct_format ? ((movie_route || tagged_movie) && jdsp_active() ? JDSP_ROUTE_MOVIE :
+            jdsp_shadow(device_origin + (a->played - guest_origin) + frames, &a->quit)) : JDSP_ROUTE_STOCK;
+        if (a->quit) break;
+        if (route == JDSP_ROUTE_MOVIE && !movie_route) {
+            movie_route = true;
+            jdsp_movie_hold(true);
+            LOG("[jdsp] movie route started on AudioOut (%u Hz, %u ch, SDL %s)\n",
+                a->rate, ch, a->stream ? "available" : "unavailable");
+        }
+        if (route == JDSP_ROUTE_DIRECT) {
+            timed = false;
+        } else if (a->stream) {
             apply_gain(a->stream);
-            if (data) SDL_PutAudioStreamData(a->stream, (const void *)(uintptr_t)data, (int)size);
+            bool queued = data && SDL_PutAudioStreamData(a->stream, (const void *)(uintptr_t)data, (int)size);
+            if (route == JDSP_ROUTE_MOVIE)
+                jdsp_movie_meter((const short *)(uintptr_t)data, frames, ch, queued);
+            else
+                jdsp_stock_meter((const short *)(uintptr_t)data, frames, ch);
             timed = wait_drain(a->stream, target, (int)(a->rate ? a->rate : 48000) * 2 * (int)ch, &a->quit, &drain, "audout");
+        } else if (route == JDSP_ROUTE_MOVIE) {
+            jdsp_movie_meter(NULL, frames, ch, false);
         }
         if (timed) {
             uint64_t ns = frames * 1000000000ull / (a->rate ? a->rate : 48000);
@@ -1869,6 +1950,7 @@ static void *audout_thread(void *arg) {
             memmove(a->tags, a->tags + 1, (a->queued - 1) * 8);
             memmove(a->sizes, a->sizes + 1, (a->queued - 1) * 8);
             memmove(a->datas, a->datas + 1, (a->queued - 1) * 8);
+            memmove(a->movie_pcm, a->movie_pcm + 1, (a->queued - 1) * sizeof a->movie_pcm[0]);
             a->queued--;
             a->played += frames;
         }
@@ -1877,6 +1959,7 @@ static void *audout_thread(void *arg) {
         kernel_signal(a->event);
         pthread_mutex_unlock(&g_klock);
     }
+    if (movie_route) jdsp_movie_hold(false);
     return NULL;
 }
 
@@ -1907,6 +1990,7 @@ static void audio_out(Service *s, IpcReq *req, IpcResp *resp) {
             a->tags[a->queued] = tag;
             a->sizes[a->queued] = size ? size : 4096;
             a->datas[a->queued] = size ? data : 0;
+            a->movie_pcm[a->queued] = a->channels == 6 && a->rate == 48000 && jdsp_movie_source();
             a->queued++;
         }
         pthread_mutex_unlock(&a->lock);

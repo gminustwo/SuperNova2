@@ -454,7 +454,11 @@ void sky(float dim) {
 void rows(const std::string &id, Box b, const std::vector<Row> &list) {
     static std::map<std::string, float> scrolls;
     float &scroll = scrolls[id], total = 0;
-    const float height = 74, help_h = 100, vw = 400;
+    // Long audio descriptions have their own column in the Sound tab.
+    const bool audio = id == "page/Sound" && list.size() >= 4;
+    const bool side = audio && b.w >= 1080;
+    const float height = 74, help_h = side ? 0 : audio ? 220 : 100, vw = side ? 338 : 400;
+    if (side) b.w -= 440;
     Box v = {b.x, b.y, b.w, b.h - help_h};
     for (auto &r : list) total += r.heading ? 58 : height;
     float most = fmaxf(0, total - v.h), want = scroll, y = v.y - scroll;
@@ -486,7 +490,7 @@ void rows(const std::string &id, Box b, const std::vector<Row> &list) {
         float my = q.y + q.h / 2, right = q.x + q.w - 30;
         text(NORMAL, 31, q.x + 34, my, ink, r.name);
         if (r.value && r.bar) {
-            float x0 = right - vw + 40, x1 = x0 + 212;
+            float x0 = right - vw + 40, x1 = x0 + (side ? 145 : 212);
             float f = r.bar();
             dl->AddRectFilled(P(x0, my - 7), P(x1, my + 7), IM_COL32(0, 50, 70, 190), 7 * S);
             if (f > 0.01f) dl->AddRectFilled(P(x0, my - 7), P(x0 + (x1 - x0) * f, my + 7), on ? CYAN : IM_COL32(150, 190, 200, 160), 7 * S);
@@ -527,6 +531,12 @@ void rows(const std::string &id, Box b, const std::vector<Row> &list) {
     if (most > 0) {  // where in it
         float len = v.h * v.h / total, top = v.y + (v.h - len) * (scroll / most);
         dl->AddRectFilled(P(b.x + b.w + 14, top), P(b.x + b.w + 20, top + len), IM_COL32(255, 255, 255, 120), 3 * S);
+    }
+    if (side) {
+        const float x = b.x + b.w + 20;
+        dl->AddLine(P(x, b.y), P(x, b.y + b.h), IM_COL32(255, 255, 255, 70), 2 * S);
+        text_wrapped(SMALL, 25, x + 24, b.y + 12, 394, SOFT, help);
+        return;
     }
     dl->AddLine(P(b.x + 6, v.y + v.h + 10), P(b.x + b.w - 6, v.y + v.h + 10), IM_COL32(255, 255, 255, 70), 2 * S);
     text_wrapped(SMALL, 25, b.x + 22, v.y + v.h + 20, b.w - 44, SOFT, help);

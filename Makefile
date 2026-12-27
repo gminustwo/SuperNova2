@@ -156,12 +156,12 @@ OSFLAGS  := -D_FILE_OFFSET_BITS=64 -D_POSIX_THREAD_SAFE_FUNCTIONS -D_CRT_RAND_S 
 GENARCH  ?= -march=x86-64-v3  # AVX2 + FMA for the lifted FP/SIMD code (simd.h); x86-64-v2 at setup without them
 GENFLAGS += -D_FILE_OFFSET_BITS=64 $(GENARCH)
 LDFLAGS  := -fuse-ld=lld -Wl,--stack,16777216 $(if $(DEPS),-L$(DEPS)/lib) -lSDL3 -lavformat -lavcodec -lavutil \
-            -lwinmm -lole32 -lshell32 -lcomdlg32 -luuid -lshaderc_shared -lcfgmgr32 -lws2_32 -liphlpapi \
+            -lwinmm -lavrt -lole32 -lshell32 -lcomdlg32 -luuid -lshaderc_shared -lcfgmgr32 -lws2_32 -liphlpapi \
             -Wl$(comma)--subsystem$(comma)windows  # no console window, the dev build too (started from Steam it opened one
                                                    # beside the game); the log is the session's file, stderr where redirected
 BACKEND_SRC := $(wildcard runtime/vk/*.c) $(wildcard runtime/vk/*.cpp)
 BACKEND_OBJ := $(patsubst runtime/%.cpp,$(B)/rt/%.o,$(patsubst runtime/%.c,$(B)/rt/%.o,$(BACKEND_SRC)))
-BACKEND_OBJ += $(B)/rt/platform/windows_rc.o  # the .exe's icon (Explorer, taskbar)
+BACKEND_OBJ += $(B)/rt/platform/jdsp_wasapi.o $(B)/rt/platform/windows_rc.o  # the .exe's icon (Explorer, taskbar)
 WINDRES  ?= windres
 IMGUI_OBJ += $(B)/imgui/imgui_impl_vulkan.o
 UIFLAGS  := -x c++ $(OSFLAGS)  # the .mm UI sources are plain C++
@@ -225,6 +225,9 @@ $(B)/rt/rcheevos_unity.o $(B)/rt/retroach.o $(B)/rt/hle/ach_ra.o: RTFLAGS += -It
 $(B)/rt/unpack.o: $(wildcard third_party/miniz/*.h) third_party/miniz/miniz_tinfl.c
 # The QR code generator (third_party/qrcodegen, MIT) for runtime/ra_phone.c, in runtime/qrcodegen_unity.c
 $(B)/rt/qrcodegen_unity.o $(B)/rt/ra_phone.o: $(wildcard third_party/qrcodegen/*.c third_party/qrcodegen/*.h)
+
+$(B)/rt/jdsp.o: $(wildcard runtime/jdsp/*)
+$(B)/rt/jdsp.o: RTFLAGS += -ffp-contract=off
 
 $(B)/rt/%.o: runtime/%.c $(RT_HDRS)
 	@mkdir -p $(dir $@)

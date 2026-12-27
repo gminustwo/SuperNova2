@@ -18,6 +18,7 @@
 #include "kernel.h"
 #include "project.h"
 #include "log.h"
+#include "jdsp.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -397,6 +398,7 @@ void log_pass_on(const char *line) {
 
 void log_finish(const char *how) {
     if (!g_on || g_finished || g_direct) return;
+    jdsp_report();
     g_finished = 1;
     const unsigned s = (unsigned)(mono_s() - g_t0);
     fprintf(stderr, "[exit] the session ended (%s) after %u:%02u:%02u\n", how ? how : "?", s / 3600, s / 60 % 60, s % 60);

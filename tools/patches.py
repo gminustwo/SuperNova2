@@ -254,6 +254,56 @@ MOVED = {
 }
 
 
+# SMG2 1.4.0 already dispatches audio after scene updates. Movie routing
+# follows decoder lifetime. Neither SMG1-specific callback is patched here.
+_AUDIO_ID = '4c4513d976582b4a7a766401a8ea6dbf199e2769'
+_AUDIO = (
+    (0x53fe90, 0xa9bd7bfd, 'jas'),
+    (0x22b24, 0x92703e48, 'voice'),
+    (0x23d70, 0x8b100448, 'pcm'),
+    (0x2721c, 0xb9527268, 'master'),
+    (0x53d184, 0xd28000e8, 'subframes'),
+    (0x53d254, 0x94012ed3, 'allocation'),
+    (0x53d2b8, 0x52811801, 'dma_size'),
+    (0x4f118, 0xf140069f, 'flush'),
+    (0x4ee40, 0x941a6100, 'wait'),
+    (0x4efec, 0x97fffc30, 'rearm'),
+    (0x65da94, 0xaa1903e3, 'size3'),
+    (0x65dadc, 0xaa1903e3, 'size3'),
+    (0x65db18, 0xb201f3e8, 'size25'),
+    (0x65db1c, 0xd376d6ca, 'size10'),
+    (0x65db44, 0xd377dad8, 'size24'),
+)
+
+
+def audio_hook(expected, kind):
+    def patch(gen, a):
+        if gen.word(a) != expected:
+            raise ValueError(f'Unexpected SMG2 audio instruction at {a:#x} ({kind})')
+        original = own(gen, a)
+        low = 'rt_jdsp_low()'
+        decl = 'extern uint32_t rt_jdsp_low(void); '
+        if kind in ('voice', 'pcm', 'master', 'jas'):
+            op = ('voice', 'pcm', 'master', 'jas').index(kind)
+            return f'{{ extern void rt_jdsp_tick(Cpu *, uint32_t); rt_jdsp_tick(c, {op}); }} ' + original
+        if kind == 'wait':
+            return '{ extern uint32_t rt_jdsp_wait(uint64_t); if (!rt_jdsp_wait(c->x[21])) { ' + original + ' } }'
+        if kind == 'rearm':
+            return unless('rt_jdsp_rearm')(gen, a)
+        if kind == 'allocation':
+            return '{ ' + decl + 'if (rt_jdsp_low()) c->x[0] = 2240; } ' + original
+        if kind == 'flush':
+            return ('{ ' + decl + 'if (rt_jdsp_low() && (c->x[20]==952 || c->x[20]==960) && '
+                    'LD8(c->x[19]+0x620)==4) (void)subs64(c,c->x[20],952); else { ' + original + ' } }')
+        if kind.startswith('size'):
+            reg = kind[4:]
+            change = f'if ({low} && c->x[22]==6 && LD32(c->x[19]+0x4f8)==4) c->x[{reg}] /= 16;'
+        else:
+            change = f'if ({low}) ' + ('c->x[8]=1;' if kind == 'subframes' else 'c->x[1]=320;')
+        return original + ' { ' + decl + change + ' }'
+    return patch
+
+
 def select(build_id, base):
     """The patches of the module with this build id, loaded at base (none for another version, or the SDK)"""
     PATCHES.clear()
@@ -268,4 +318,9 @@ def select(build_id, base):
             a = base + here(off)
             assert a not in PATCHES, hex(off)
             PATCHES[a] = f
+    if build_id == _AUDIO_ID:
+        for off, word, kind in _AUDIO:
+            addr = base + off
+            assert addr not in PATCHES
+            PATCHES[addr] = audio_hook(word, kind)
     return len(PATCHES)

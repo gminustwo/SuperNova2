@@ -4,6 +4,7 @@
 #include <SDL3/SDL_main.h>  // (main is SDL_main: SDL's Java activity calls it in libmain.so)
 #endif
 #include <stdarg.h>
+#include "jdsp.h"
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -83,6 +84,7 @@ static void boot(const char *root) {
     if (!gamelib_load(root, why, sizeof why)) FATAL("%s\n", why);
     loader_load(exefs);
     { extern void settings_load(void); settings_load(); }
+    jdsp_boot(exefs);
     kernel_init();
     dispatch_init();
     { extern void game_hooks_init(void); game_hooks_init(); }
