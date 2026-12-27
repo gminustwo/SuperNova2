@@ -85,12 +85,30 @@ void kernel_signal(KObject *o) {
 
 // ------------------------------------------------------------------ time
 
+// A thread that waits by reading the time over and over (Galaxy 2's sound thread 14e, for one on another core) gets a
+// moment's sleep each time once that has gone on for half a millisecond. It keeps its core, as on the console, but not
+// one of the PC's processors, which the thread it waits for may need: with 4 of them such a wait took up to 243 ms.
+// LARECOMP_TICK_SPIN=1 (test): never, as before.
+static void tick_spin(uint64_t now) {
+    static __thread uint64_t first, last;
+    static __thread uint32_t calls;
+    static int off = -1;
+    if (off < 0) off = getenv("LARECOMP_TICK_SPIN") != NULL;
+    if (off || !t_cur) return;
+    if (now - last > 20000 || calls != t_cur->host_calls) first = now, calls = t_cur->host_calls;  // (did something else)
+    last = now;
+    if (now - first < 500000) return;
+    plat_sleep_guest(200000);
+    last = plat_now_ns();
+}
+
 uint64_t rt_ticks(void) {
     // 19.2 MHz system tick
     uint64_t ns = plat_now_ns();
     static double scale = -1;
     if (scale < 0) scale = getenv("LARECOMP_TICK_SCALE") ? atof(getenv("LARECOMP_TICK_SCALE")) : 1.0;
     if (scale != 1.0) ns = (uint64_t)(ns * scale);
+    tick_spin(ns);
     return (uint64_t)((__uint128_t)ns * 192 / 10000);
 }
 
@@ -115,7 +133,7 @@ __thread uint64_t g_blocked_ns;
 // that waits gives way at its next system call or indirect call (kernel_give_way), and where none comes soon it's stopped
 // where it is (core_park: the game waits for some things in a loop that only looks at memory). One that sleeps lets go of the
 // core, and so does one that's in the runtime's code for long (a shader being built), once another wants it.
-// (test) LARECOMP_ONE_CORE=0: all at once, as before; 2: core 1 too (one_core); LARECOMP_CORE_PAUSE=<microseconds>: a pause in each stretch at the top
+// (test) LARECOMP_ONE_CORE=0: all at once, as before; 2: core 1 too (one_core); 3: the background threads too (needs_core); LARECOMP_CORE_PAUSE=<microseconds>: a pause in each stretch at the top
 // priority, counting how often another thread of the core is in the game's code meanwhile; LARECOMP_CORE_JITTER=<microseconds>
 // [:<frame>] (Windows): now and then one of the game's threads stands still for up to that long wherever it is, as on a busy
 // PC, from that frame on;
@@ -145,6 +163,15 @@ static bool one_core(int core) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("LARECOMP_ONE_CORE"); on = e ? atoi(e) : 1; }
     return on > 1 || (on && core != 1);
+}
+// The least urgent threads (58 and 59: the new textures' file reader and decoder) are the console version's own, with real
+// locks; the Wii game's have 28 to 46. They go on beside the others, and need the core only at the top priority like anyone:
+// made to give way 20 times a frame while they decoded, they had Galaxy 2's file select at 10 to 40 fps on a busy PC
+#define BACKGROUND_PRIO 50
+static bool needs_core(const KThread *t) {
+    static int all = -1;
+    if (all < 0) all = getenv("LARECOMP_ONE_CORE") && atoi(getenv("LARECOMP_ONE_CORE")) > 2;  // (test: 3)
+    return one_core(t->core) && (all || __atomic_load_n(&t->prio, __ATOMIC_SEQ_CST) < BACKGROUND_PRIO);
 }
 static bool thread_log(void) {
     static int on = -1;
@@ -312,18 +339,27 @@ static void core_uses(void) {
     }
 }
 
+// (not sched_yield: on a busy PC that lets another program's thread have the processor for a whole time slice)
+static void core_pause(void) {
+#if defined(__x86_64__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ volatile("yield");
+#endif
+}
+
 // ---- the current thread's ways to and from its core
 static const char *thread_name(const KThread *t);
 static void core_take(KThread *t, bool first) {  // to the game's code
     if (atomic_load(&t->core_state) == CORE_GAME) return;  // (it has been given it)
-    if (!one_core(t->core)) { atomic_store(&t->core_state, CORE_GAME); return; }
+    if (!needs_core(t)) { atomic_store(&t->core_state, CORE_GAME); return; }
     Core *k = core_of(t);
     const uint64_t t0 = plat_now_ns();
     uint64_t now = t0;
     pthread_mutex_lock(&k->lock);
     if (atomic_load(&t->core_state) != CORE_GAME) core_list(k, t, first), core_ask(k);
     pthread_mutex_unlock(&k->lock);
-    while (atomic_load(&t->core_state) != CORE_GAME && (now = plat_now_ns()) - t0 < 20000) sched_yield();  // (most waits end by then)
+    while (atomic_load(&t->core_state) != CORE_GAME && (now = plat_now_ns()) - t0 < 20000) core_pause();  // (most waits end by then)
     if (atomic_load(&t->core_state) == CORE_GAME) { g_blocked_ns += now - t0; return; }
 
     const KThread *in_ours = NULL;  // who was in a call of ours at the last look, in which one, and since when it's known
@@ -510,6 +546,7 @@ static void set_prio(KThread *t, int prio) {
     if (thread_log() && prio != TOP_PRIO && was != TOP_PRIO && prio != was)
         LOG("[kernel] thread %x: prio %d -> %d (by %x)\n", t->handle, was, prio, t_cur ? t_cur->handle : 0);
     if (t == t_cur) t->raised = prio == TOP_PRIO && (t->raised || was > TOP_PRIO);
+    if (t == t_cur && (was < BACKGROUND_PRIO) != (prio < BACKGROUND_PRIO)) core_put(t);  // (with or without it from here on: core_take, back in the game's code)
     __atomic_store_n(&t->prio, prio, __ATOMIC_SEQ_CST);
     if (one_core(t->core) && (t != t_cur || prio > was) && atomic_load(&core_of(t)->waiting)) {  // (its own core's: given way to in rt_svc)
         Core *k = core_of(t);
