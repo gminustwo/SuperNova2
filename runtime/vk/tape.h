@@ -4,7 +4,7 @@
 #include "guest.h"
 
 typedef struct { VkDeviceMemory mem; VkDeviceSize at; } GuestBuf;  // a buffer's place in its memory
-typedef struct { uint8_t *ptr; VkDeviceSize at; } GuestMem;        // a block mapped: where, from which offset on
+typedef struct { uint8_t *ptr; VkDeviceSize at, size; uint32_t type; } GuestMem;  // a block; mapped: where, from which offset on
 const uint8_t *tape_ptr(VkBuffer buf, VkDeviceSize at);            // host address of a buffer's byte, or NULL
 
 // A descriptor set's contents as last written
@@ -76,6 +76,7 @@ VkImageView between_picture(int i);
 void between_forget(void);
 void between_image_gone(GuestImage *g);
 void between_late(VkImage img, VkImageView view, VkFramebuffer fb);
+void between_late_image(VkImage img, VkDeviceMemory mem);
 void between_sweep(void);  // (each frame)
 void between_view_gone(GuestView *v);
 void between_framebuffer_gone(GuestFb *f);

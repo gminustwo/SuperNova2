@@ -575,6 +575,7 @@ static void drop(VkImage img, VkDeviceMemory mem, VkImageView view, VkFramebuffe
 }
 // What the game is done with, the pictures in between may still be drawing with: gone a few frames later
 void between_late(VkImage img, VkImageView view, VkFramebuffer fb) { drop(img, VK_NULL_HANDLE, view, fb); }
+void between_late_image(VkImage img, VkDeviceMemory mem) { drop(img, mem, VK_NULL_HANDLE, VK_NULL_HANDLE); }
 void between_sweep(void) {
     pthread_mutex_lock(&gone_lock);
     for (uint32_t i = 0; i < ngone;) {
